@@ -99,9 +99,14 @@ def parse_graph(raw: str) -> tuple[list[Entity], list[Relation]]:
     return list(entities.values()), relations
 
 
+def build_prompt(text: str) -> str:
+    return PROMPT.format(types=", ".join(ENTITY_TYPES), text=text)
+
+
 def extract_graph(
     text: str, llm: OpenRouterClient, model: str
 ) -> tuple[list[Entity], list[Relation]]:
-    prompt = PROMPT.format(types=", ".join(ENTITY_TYPES), text=text)
-    raw = llm.chat(model, [{"role": "user", "content": prompt}], max_tokens=1500, json_mode=True)
+    raw = llm.chat(
+        model, [{"role": "user", "content": build_prompt(text)}], max_tokens=1500, json_mode=True
+    )
     return parse_graph(raw)

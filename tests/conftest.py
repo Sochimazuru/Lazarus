@@ -1,10 +1,15 @@
+import hashlib
 import json
 import os
+import re
 
 import httpx
+import numpy as np
 import psycopg
 import pytest
 
+from lazarus.config import Settings
+from lazarus.embedding import Embedder
 from lazarus.llm import Budget, OpenRouterClient
 
 MODELS = {
@@ -80,3 +85,35 @@ def dsn(_pg_uri):
     with psycopg.connect(_pg_uri, autocommit=True) as conn:
         conn.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
     return _pg_uri
+
+
+class HashingModel:
+    """Deterministic bag-of-words embedder: shared words -> similar vectors."""
+
+    prompts: dict = {}
+
+    def get_sentence_embedding_dimension(self):
+        return 64
+
+    def encode(self, sentences, **kwargs):
+        out = np.zeros((len(sentences), 64), dtype=np.float32)
+        for i, s in enumerate(sentences):
+            for word in re.findall(r"\w+", s.lower()):
+                out[i, int(hashlib.md5(word.encode()).hexdigest(), 16) % 64] += 1
+        norms = np.linalg.norm(out, axis=1, keepdims=True)
+        return out / np.where(norms == 0, 1, norms)
+
+
+@pytest.fixture
+def embedder():
+    return Embedder("hashing-test", HashingModel())
+
+
+@pytest.fixture
+def settings(monkeypatch):
+    """Settings built without reading the real .env, so tests never see live keys."""
+    monkeypatch.setattr("lazarus.config.load_dotenv", lambda **kw: None)
+    for name in ("OPENROUTER_KEY", "RUNPOD_KEY", "LAZARUS_MINERU_API_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LAZARUS_API_KEY", "test-key")
+    return Settings.from_env()
