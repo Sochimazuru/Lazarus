@@ -97,20 +97,37 @@ def clean_title(title: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", title or "")).strip()
 
 
-def graph_view(store: Store, chunk_ids: list[int] | None = None, limit: int = 60) -> dict:
+def graph_view(
+    store: Store, chunk_ids: list[int] | None = None, limit: int = 60, expand: int = 0
+) -> dict:
     """Nodes and edges for drawing. Names that differ only in case are one node.
 
     Without ``chunk_ids``: hub entities, ranked by how many different papers mention them,
     with their most frequent relations. With ``chunk_ids`` (e.g. a query's evidence): the
-    entities and relations extracted from those chunks.
+    entities and relations extracted from those chunks, marked ``core``; ``expand`` adds up
+    to that many more edges from the rest of the graph that touch those entities, edges
+    joining two core entities first, so the answer's facts show how they connect.
     """
+    agg = (
+        "SELECT lower(source), relation, lower(target), bool_or(stated), count(*), "
+        "min(doc_id), min(evidence) FROM relations "
+    )
     if chunk_ids:
         rows = store.conn.execute(
-            "SELECT lower(source), relation, lower(target), bool_or(stated), count(*), "
-            "min(doc_id) FROM relations WHERE chunk_id = ANY(%s) "
-            "GROUP BY 1, 2, 3 ORDER BY count(*) DESC LIMIT %s",
+            agg + "WHERE chunk_id = ANY(%s) GROUP BY 1, 2, 3 ORDER BY count(*) DESC LIMIT %s",
             (list(chunk_ids), limit * 2),
         ).fetchall()
+        core = {n for r in rows for n in (r[0], r[2])}
+        extra = []
+        if expand and core:
+            extra = store.conn.execute(
+                agg + "WHERE (lower(source) = ANY(%s) OR lower(target) = ANY(%s)) "
+                "AND NOT chunk_id = ANY(%s) GROUP BY 1, 2, 3 "
+                "ORDER BY bool_and(lower(source) = ANY(%s) AND lower(target) = ANY(%s)) DESC, "
+                "count(*) DESC LIMIT %s",
+                (list(core), list(core), list(chunk_ids), list(core), list(core), expand),
+            ).fetchall()
+        tagged = [(*r, True) for r in rows] + [(*r, False) for r in extra]
     else:
         hubs = max(8, limit // 4)
         rows = store.conn.execute(
@@ -118,13 +135,16 @@ def graph_view(store: Store, chunk_ids: list[int] | None = None, limit: int = 60
             "  UNION ALL SELECT lower(target), doc_id FROM relations), "
             "hubs AS (SELECT n FROM ends WHERE length(n) > 2 GROUP BY n "
             "  ORDER BY count(DISTINCT doc_id) DESC, count(*) DESC LIMIT %s) "
-            "SELECT lower(source), relation, lower(target), bool_or(stated), count(*), "
-            "min(doc_id) FROM relations "
-            "WHERE lower(source) IN (SELECT n FROM hubs) OR lower(target) IN (SELECT n FROM hubs) "
+            + agg
+            + "WHERE lower(source) IN (SELECT n FROM hubs) "
+            "OR lower(target) IN (SELECT n FROM hubs) "
             "GROUP BY 1, 2, 3 ORDER BY count(*) DESC LIMIT %s",
             (hubs, limit),
         ).fetchall()
-    keys = {n for r in rows for n in (r[0], r[2])}
+        core = set()
+        tagged = [(*r, False) for r in rows]
+
+    keys = {n for r in tagged for n in (r[0], r[2])}
     known = {
         k: (name, etype)
         for k, name, etype in store.conn.execute(
@@ -136,12 +156,17 @@ def graph_view(store: Store, chunk_ids: list[int] | None = None, limit: int = 60
         return known.get(key, (key, ""))[0]
 
     degree: dict[str, int] = {}
-    for s_, _, t, _, n, _ in rows:
+    for s_, _, t, _, n, _, _, _ in tagged:
         degree[s_] = degree.get(s_, 0) + n
         degree[t] = degree.get(t, 0) + n
     return {
         "nodes": [
-            {"id": name(k), "type": known.get(k, ("", "Other"))[1], "degree": degree.get(k, 0)}
+            {
+                "id": name(k),
+                "type": known.get(k, ("", "Other"))[1],
+                "degree": degree.get(k, 0),
+                "core": k in core,
+            }
             for k in sorted(keys)
         ],
         "edges": [
@@ -152,8 +177,10 @@ def graph_view(store: Store, chunk_ids: list[int] | None = None, limit: int = 60
                 "stated": st,
                 "count": n,
                 "doc_id": d,
+                "evidence": (ev or "")[:200],
+                "core": is_core,
             }
-            for s_, r, t, st, n, d in rows
+            for s_, r, t, st, n, d, ev, is_core in tagged
         ],
     }
 

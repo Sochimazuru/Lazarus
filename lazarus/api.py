@@ -225,11 +225,12 @@ def create_app(
         }
 
     @app.get("/viz/graph")
-    def viz_graph(chunk_ids: str | None = None, limit: int = 60) -> dict:
+    def viz_graph(chunk_ids: str | None = None, limit: int = 60, expand: int = 0) -> dict:
         """Knowledge-graph nodes and edges: the most connected entities, or those extracted
-        from the given chunks (comma-separated ids, e.g. a query's ``chunk_ids``)."""
+        from the given chunks (comma-separated ids, e.g. a query's ``chunk_ids``), plus up
+        to ``expand`` edges linking them to the rest of the graph."""
         ids = [int(i) for i in chunk_ids.split(",") if i.strip()] if chunk_ids else None
-        return graph_view(store, ids, min(limit, 300))
+        return graph_view(store, ids, min(limit, 300), min(expand, 200))
 
     @app.get("/explore")
     def explore(topic: str, limit: int = 10) -> dict:

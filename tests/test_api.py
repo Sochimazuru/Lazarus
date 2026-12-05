@@ -153,3 +153,11 @@ def test_ui_is_public_and_viz_endpoints_need_the_key(client, fake_openrouter):
 
     graph = client.get("/viz/graph", headers=HEADERS).json()
     assert {"nodes", "edges"} <= set(graph)
+
+    ids = ",".join(map(str, body["chunk_ids"]))
+    answer_graph = client.get(
+        "/viz/graph", params={"chunk_ids": ids, "expand": 10}, headers=HEADERS
+    ).json()
+    assert any(e["core"] for e in answer_graph["edges"])
+    assert any(n["core"] for n in answer_graph["nodes"])
+    assert {"evidence", "count", "stated"} <= set(answer_graph["edges"][0])
