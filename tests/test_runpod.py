@@ -117,3 +117,8 @@ def test_cleanup_removes_only_lazarus_pods(fake, client):
     fake.pods = {"a": {"id": "a", "name": "lazarus-x"}, "b": {"id": "b", "name": "other"}}
     assert cleanup_pods(client) == ["a"]
     assert list(fake.pods) == ["b"]
+
+
+def test_pod_pins_the_mineru_version_the_client_speaks():
+    # Newer MinerU releases replaced /file_parse with an async /v1/tasks API.
+    assert '"mineru[core]==3.4.5"' in runpod.pod_spec("lazarus-x", 45)["dockerArgs"]
