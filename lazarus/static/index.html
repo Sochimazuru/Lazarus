@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Lazarus</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/plotly.js/2.35.2/plotly.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
 <script src="https://unpkg.com/vis-network@9.1.9/standalone/umd/vis-network.min.js"></script>
 <style>
   :root { --bg:#f7f7f5; --panel:#fff; --ink:#1d1d1b; --muted:#6b6b66; --line:#e3e2dd;
@@ -93,6 +93,7 @@
         <button class="ghost" id="gQuery" disabled>Behind the last answer</button>
       </div>
       <div id="graph"></div>
+      <div class="meta err" id="graphErr"></div>
       <div class="meta">Solid edges: stated by the authors. Dashed: inferred by the model.</div>
     </section>
   </div>
@@ -121,8 +122,8 @@ async function connect() {
     $("stats").textContent = `${s.documents} papers · ${s.chunks.toLocaleString()} chunks · ` +
       `${s.entities.toLocaleString()} entities · ${s.relations.toLocaleString()} relations · ` +
       `${s.embedding_model} (${s.embedding_dim}-d)`;
-    loadMap();
-    loadGraph();
+    loadMap().catch((e) => { $("mapNote").innerHTML = ` · <span class="err">map: ${e.message}</span>`; });
+    loadGraph().catch((e) => { $("graphErr").textContent = `graph: ${e.message}`; });
   } catch (e) { $("stats").innerHTML = `<span class="err">${e.message}</span>`; }
 }
 
@@ -177,6 +178,7 @@ function drawMap(queryPoint, hitIds) {
 
 let network = null;
 async function loadGraph(chunkIds) {
+  $("graphErr").textContent = "";
   const qs = chunkIds && chunkIds.length ? `?chunk_ids=${chunkIds.join(",")}&limit=80` : "?limit=60";
   const g = await api(`/viz/graph${qs}`);
   const nodes = new vis.DataSet(g.nodes.map((n) => ({
@@ -197,8 +199,9 @@ async function loadGraph(chunkIds) {
 }
 
 $("connect").onclick = connect;
-$("gAll").onclick = () => loadGraph();
-$("gQuery").onclick = () => loadGraph(lastChunkIds);
+const graphErr = (e) => { $("graphErr").textContent = `graph: ${e.message}`; };
+$("gAll").onclick = () => loadGraph().catch(graphErr);
+$("gQuery").onclick = () => loadGraph(lastChunkIds).catch(graphErr);
 
 $("ask").onsubmit = async (ev) => {
   ev.preventDefault();
@@ -214,12 +217,15 @@ $("ask").onsubmit = async (ev) => {
       .replace(/\[([0-9a-f]{8}:\d+)\]/g, '<span class="cite">[$1]</span>');
     $("answerMeta").textContent = `confidence ${r.confidence} · retrieval ${r.retrieval_seconds}s · ${r.model}`;
     $("sources").innerHTML = r.sources.map((s) => `<div class="src ${s.cited ? "used" : ""}">
-      <b>${s.citation}</b> ${s.modality} · ${s.methods.join("+")}<br>${s.snippet.slice(0, 220)
+      <b>${s.citation}</b> ${s.modality} · ${s.methods.join("+")}<br>${s.snippet
+      .replace(/<[^>]+>/g, "").slice(0, 220)
       .replace(/[&<>]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]))}…</div>`).join("");
     lastChunkIds = r.chunk_ids;
     $("gQuery").disabled = false;
-    if (points && r.map_point) drawMap(r.map_point, r.chunk_ids);
-    loadGraph(r.chunk_ids);
+    // The answer is shown; a map or graph problem is reported in its own panel.
+    try { if (points && r.map_point) drawMap(r.map_point, r.chunk_ids); }
+    catch (e) { $("mapNote").innerHTML = ` · <span class="err">map: ${e.message}</span>`; }
+    loadGraph(r.chunk_ids).catch((e) => { $("graphErr").textContent = `graph: ${e.message}`; });
   } catch (e) {
     $("answer").innerHTML = `<span class="err">${e.message}</span>`;
   } finally { $("go").disabled = false; }
