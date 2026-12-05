@@ -16,6 +16,7 @@ from lazarus.ingestion import TEXT_SUFFIXES
 from lazarus.llm import Budget, OpenRouterClient
 from lazarus.observability import configure_logging
 from lazarus.runpod import (
+    EMBED_DIM,
     EMBED_MODEL,
     EMBED_PORT,
     LLM_MODEL,
@@ -28,7 +29,10 @@ from lazarus.runpod import (
 
 # Output budget for extraction on a pod: no per-token bill there, and dense chunks need more
 # than 1500 tokens of JSON (shorter limits cut replies off mid-object).
-POD_MAX_TOKENS = 3000
+POD_MAX_TOKENS = 2000
+# Parallel extraction calls on a pod. More makes each reply slower, and RunPod's proxy
+# cuts any request after ~100 s (HTTP 524).
+POD_WORKERS = 32
 SKIP_DIRS = {".obsidian", ".git", ".trash", "node_modules"}
 
 
@@ -94,61 +98,123 @@ def cmd_fetch(settings: Settings, args: argparse.Namespace) -> None:
 
 
 def cmd_index(settings: Settings, args: argparse.Namespace) -> None:
-    from lazarus.embedding import Embedder, RemoteModel
-    from lazarus.indexer import Indexer, extract_pending
-    from lazarus.llm import OpenAICompatClient
+    from lazarus.embedding import Embedder
+    from lazarus.indexer import Indexer
 
     files = collect(args.paths)
     if not files:
         sys.exit("nothing to index")
     work_dir = Path(settings.data_dir) / "parsed"
-    if args.gpu and not settings.runpod_key:
-        sys.exit("--gpu needs RUNPOD_KEY")
-    if args.gpu:
-        # Parse every new PDF in one MinerU pod session; that pod is dropped before indexing.
-        pending = [
-            f
-            for f in files
-            if f.suffix.lower() == ".pdf" and ingestion.parse_cached(f, work_dir) is None
-        ]
-        if pending:
-            with mineru_pod(RunPodClient(settings.runpod_key), settings) as url:
-                failures = ingestion.parse_pdfs_remote(
-                    pending, url, work_dir, settings.mineru_backend
-                )
-            print(f"parsed {len(pending) - len(failures)}/{len(pending)} PDFs on the GPU pod")
-            for path, error in failures.items():
-                print(f"  parse failed: {path.name}: {error}")
-
     llm = None if args.no_llm else _llm(settings)
-    if not args.gpu:
+    if args.gpu:
+        if not settings.runpod_key:
+            sys.exit("--gpu needs RUNPOD_KEY")
+        _index_on_pods(settings, args, files, work_dir, llm)
+    else:
         embedder = Embedder(settings.embedding_model)
         store = _store(settings, embedder)
         _index_files(Indexer(settings, store, embedder, llm, not args.no_graph), files, work_dir)
-    else:
-        # One vLLM pod serves the embedding model and the extraction LLM: embedding the
-        # corpus on this CPU would take hours, on the pod minutes. Queries are still embedded
-        # locally with the same model, so vectors share one space.
-        if settings.embedding_model != EMBED_MODEL:
-            sys.exit(f"--gpu embeds with {EMBED_MODEL}; the index uses {settings.embedding_model}")
+    if llm:
+        print(f"OpenRouter spend this run: ${llm.budget.spent_usd:.4f}")
+
+
+def _index_on_pods(settings, args, files, work_dir, llm) -> None:
+    """Parse on MinerU pods, caption locally, then embed and extract on vLLM pods.
+
+    Each step runs in rounds of pods, each stopping before its time cap, until nothing is
+    left or ``--rounds`` is used up. Papers already in the index are never redone.
+    """
+    from lazarus.embedding import Embedder, RemoteModel
+    from lazarus.indexer import Indexer, extract_pending
+    from lazarus.llm import OpenAICompatClient
+    from lazarus.storage import Store
+
+    if settings.embedding_model != EMBED_MODEL:
+        sys.exit(f"--gpu embeds with {EMBED_MODEL}; the index uses {settings.embedding_model}")
+    client = RunPodClient(settings.runpod_key)
+    store = Store(settings.database_url, EMBED_MODEL, EMBED_DIM)
+    todo = [f for f in files if not store.has_document(ingestion.doc_id_for(f))]
+    print(f"{len(files) - len(todo)} of {len(files)} files already indexed", flush=True)
+
+    _parse_on_pods(client, settings, todo, work_dir, args.pods, args.rounds)
+
+    if llm and settings.caption_figures:  # cached now, so indexing on the pod costs nothing
+        _precaption(settings, store, llm, todo, work_dir)
+
+    extract = not (args.no_llm or args.no_graph)
+    for round_no in range(1, args.rounds + 1):
+        todo = [
+            f
+            for f in todo
+            if not store.has_document(ingestion.doc_id_for(f)) and _parsed(f, work_dir)
+        ]
+        pending = store.count_pending_graph() if extract else 0
+        if not todo and not pending:
+            break
+        print(f"vLLM round {round_no}: {len(todo)} files to index, {pending} chunks to extract")
         deadline = _pod_deadline(settings)
-        with llm_pod(RunPodClient(settings.runpod_key), settings) as url:
+        with llm_pod(client, settings) as url:
             embedder = Embedder(EMBED_MODEL, RemoteModel(port_url(url, EMBED_PORT), EMBED_MODEL))
-            store = _store(settings, embedder)
-            _index_files(Indexer(settings, store, embedder, llm, extract=False), files, work_dir)
-            if not (args.no_llm or args.no_graph):
+            indexer = Indexer(settings, store, embedder, llm, extract=False)
+            _index_files(indexer, todo, work_dir, deadline)
+            if extract and time.monotonic() < deadline:
                 report = extract_pending(
                     store,
                     OpenAICompatClient(url),
                     LLM_MODEL,
-                    workers=64,
+                    workers=POD_WORKERS,
                     deadline=deadline,
                     max_tokens=POD_MAX_TOKENS,
                 )
-                print(json.dumps(dataclasses.asdict(report)))
-        print(json.dumps(store.stats(), default=str))
-    if llm:
-        print(f"OpenRouter spend this run: ${llm.budget.spent_usd:.4f}")
+                print(json.dumps(dataclasses.asdict(report)), flush=True)
+    print(json.dumps(store.stats(), default=str))
+
+
+def _parsed(path: Path, work_dir: Path) -> bool:
+    return path.suffix.lower() != ".pdf" or ingestion.parse_cached(path, work_dir) is not None
+
+
+def _parse_on_pods(client, settings, files, work_dir, pods: int, rounds: int) -> None:
+    """Parse unparsed PDFs on ``pods`` MinerU pods at once, in rounds."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one_pod(batch: list[Path]) -> dict[Path, str]:
+        deadline = _pod_deadline(settings)
+        with mineru_pod(client, settings) as url:
+            return ingestion.parse_pdfs_remote(
+                batch, url, work_dir, settings.mineru_backend, deadline=deadline
+            )
+
+    for round_no in range(1, rounds + 1):
+        pending = [f for f in files if not _parsed(f, work_dir)]
+        if not pending:
+            return
+        n = min(pods, len(pending))
+        print(f"MinerU round {round_no}: {len(pending)} PDFs on {n} pod(s)", flush=True)
+        try:
+            with ThreadPoolExecutor(n) as pool:
+                results = list(pool.map(one_pod, [pending[i::n] for i in range(n)]))
+        except KeyboardInterrupt:  # pods in worker threads: sweep them before leaving
+            print("interrupted; terminated:", cleanup_pods(client) or "none")
+            raise
+        for failures in results:
+            for path, error in failures.items():
+                print(f"  parse failed: {path.name}: {error[:200]}", flush=True)
+
+
+def _precaption(settings, store, llm, files: list[Path], work_dir: Path) -> None:
+    from lazarus.indexer import Indexer
+
+    parser = Indexer(settings, store, None, llm)
+    done = 0
+    for f in files:
+        if not _parsed(f, work_dir):
+            continue
+        doc = parser.parse(f, work_dir)
+        done += ingestion.caption_figures(
+            doc, llm, settings.vision_model, settings.max_figures_per_doc, cache=store
+        )
+    print(f"figure captions ready: {done} (OpenRouter ${llm.budget.spent_usd:.4f} so far)")
 
 
 def _pod_deadline(settings: Settings) -> float:
@@ -156,14 +222,17 @@ def _pod_deadline(settings: Settings) -> float:
     return time.monotonic() + (settings.runpod_max_minutes - 3) * 60
 
 
-def _index_files(indexer, files: list[Path], work_dir: Path) -> None:
+def _index_files(indexer, files: list[Path], work_dir: Path, deadline: float | None = None):
     for f in files:
+        if deadline is not None and time.monotonic() > deadline:
+            print("pod deadline reached; remaining files wait for the next round")
+            return
         try:
             report = indexer.index(f, work_dir)
         except Exception as exc:  # one bad file must not stop a large batch
             print(json.dumps({"file": str(f), "error": f"{type(exc).__name__}: {exc}"}))
             continue
-        print(json.dumps(dataclasses.asdict(report)))
+        print(json.dumps(dataclasses.asdict(report)), flush=True)
 
 
 def cmd_extract(settings: Settings, args: argparse.Namespace) -> None:
@@ -258,9 +327,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument(
         "--no-graph", action="store_true", help="caption figures but leave the graph to `extract`"
     )
+    p.add_argument("--pods", type=int, default=1, help="MinerU pods to run at once (--gpu)")
+    p.add_argument("--rounds", type=int, default=8, help="max pod rounds per step (--gpu)")
     p = sub.add_parser("extract", help="build the knowledge graph for chunks that lack it")
     p.add_argument("--gpu", action="store_true", help=f"run {LLM_MODEL} on a temporary pod")
-    p.add_argument("--workers", type=int, default=1, help="parallel LLM calls (64 for --gpu)")
+    p.add_argument("--workers", type=int, default=1, help="parallel LLM calls (32 for --gpu)")
     p.add_argument("--limit", type=int)
     p.add_argument(
         "--redo-empty",

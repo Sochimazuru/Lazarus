@@ -182,3 +182,16 @@ def test_captions_skip_tables_and_are_cached(tmp_path, llm, fake_openrouter):
     assert ingestion.caption_figures(again, llm, "openai/gpt-5.4-nano", 5, cache) == 1
     assert len(fake_openrouter.requests) == 1  # second run served from the cache
     assert "Loss curve rises" in again.figures[0].text
+
+
+def test_batch_parse_sends_nothing_after_deadline(tmp_path, monkeypatch):
+    import time
+
+    pdf = tmp_path / "late.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    fake = FakeMinerUTasks(monkeypatch, {"content_list": FIXTURE.read_text(), "images": {}})
+    failures = ingestion.parse_pdfs_remote(
+        [pdf], "http://pod:8000", tmp_path / "out", deadline=time.monotonic() - 1
+    )
+    assert failures == {} and fake.tasks == {}  # left for the next pod, not failed
+    assert ingestion.parse_cached(pdf, tmp_path / "out") is None

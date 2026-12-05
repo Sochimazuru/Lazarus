@@ -34,6 +34,9 @@ Rules:
   authors say so themselves.
 - Use relation names in snake_case (achieved, targeted, evaluated_on, caused_by, ...).
 - Every relation source/target must appear in entities. Return empty lists if nothing fits.
+- At most 15 entities and 15 relations: keep the ones that matter most for what was
+  attempted and what fell short. For a table, summarise the key comparisons instead of
+  listing every cell.
 
 Excerpt:
 \"\"\"{text}\"\"\""""

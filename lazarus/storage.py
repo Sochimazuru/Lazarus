@@ -133,6 +133,15 @@ class Store:
                 (doc_id, source, title),
             )
 
+    def has_document(self, doc_id: str) -> bool:
+        return (
+            self.conn.execute("SELECT 1 FROM documents WHERE id = %s", (doc_id,)).fetchone()
+            is not None
+        )
+
+    def count_pending_graph(self) -> int:
+        return self.conn.execute("SELECT count(*) FROM chunks WHERE NOT graph_done").fetchone()[0]
+
     def add_chunk(
         self, doc_id: str, page: int, modality: str, content: str, embedding: np.ndarray
     ) -> int:

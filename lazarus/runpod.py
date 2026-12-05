@@ -51,6 +51,7 @@ FATAL_LOG_SIGNS = (
 # Open model for graph extraction on a pod; with the embedder it fits a 16 GB card.
 LLM_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
 EMBED_MODEL = "Qwen/Qwen3-Embedding-0.6B"  # must match the index's pinned embedding model
+EMBED_DIM = 1024
 
 
 @dataclass(frozen=True)

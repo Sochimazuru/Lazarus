@@ -215,24 +215,39 @@ def parse_pdf_remote(
 
 
 def parse_pdfs_remote(
-    paths: list[Path], api_url: str, out_dir: Path, backend: str = "pipeline", workers: int = 4
+    paths: list[Path],
+    api_url: str,
+    out_dir: Path,
+    backend: str = "pipeline",
+    workers: int = 4,
+    deadline: float | None = None,
 ) -> dict[Path, str]:
     """Parse many PDFs on one ``mineru-api`` server, a few at a time.
 
     Returns the failures (path -> error); one bad PDF does not stop the batch.
     mineru-api runs 3 tasks at once by default; a fourth worker keeps an upload queued.
+    No new PDF is sent after ``deadline`` (a ``time.monotonic()`` value); those are left
+    unparsed, not failed, for the next pod.
     """
+
+    def run(path: Path) -> ParsedDocument | None:
+        if deadline is not None and time.monotonic() > deadline:
+            return None
+        return parse_pdf_remote(path, api_url, out_dir, backend)
+
     failures: dict[Path, str] = {}
     with ThreadPoolExecutor(workers) as pool:
-        futures = {pool.submit(parse_pdf_remote, p, api_url, out_dir, backend): p for p in paths}
+        futures = {pool.submit(run, p): p for p in paths}
         for done, future in enumerate(as_completed(futures), 1):
             path = futures[future]
             try:
                 doc = future.result()
-                log.info("parsed %d/%d %s: %d blocks", done, len(paths), path.name, len(doc.blocks))
             except Exception as exc:  # reported per file; the batch continues
                 failures[path] = f"{type(exc).__name__}: {exc}"
                 log.warning("parse failed %d/%d %s: %s", done, len(paths), path.name, exc)
+                continue
+            if doc is not None:
+                log.info("parsed %d/%d %s: %d blocks", done, len(paths), path.name, len(doc.blocks))
     return failures
 
 
