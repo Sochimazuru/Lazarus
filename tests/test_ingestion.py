@@ -74,3 +74,26 @@ def test_parse_text_splits_markdown(tmp_path):
         "LR too high.",
     ]
     assert doc.blocks[2].heading_level == 2
+
+
+def test_caption_figures_appends_vlm_description(tmp_path, llm, fake_openrouter):
+    (tmp_path / "images").mkdir()
+    (tmp_path / "images" / "fig1.jpg").write_bytes(b"\xff\xd8\xff\x00")
+    blocks = ingestion.blocks_from_content_list(json.loads(FIXTURE.read_text()), tmp_path)
+    doc = ingestion.ParsedDocument("d1", "paper.pdf", "t", blocks)
+    fake_openrouter.replies.append("Loss curve rises sharply after epoch 40.")
+    # tab1.jpg is missing on disk, so only the figure is sent.
+    assert ingestion.caption_figures(doc, llm, "openai/gpt-5.4-nano", max_figures=5) == 1
+    assert "[Figure description] Loss curve rises" in doc.figures[0].text
+    sent = fake_openrouter.requests[0]["messages"][0]["content"]
+    assert sent[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
+
+def test_caption_figures_stops_at_budget(tmp_path, llm, fake_openrouter):
+    (tmp_path / "images").mkdir()
+    (tmp_path / "images" / "fig1.jpg").write_bytes(b"\xff\xd8\xff\x00")
+    blocks = ingestion.blocks_from_content_list(json.loads(FIXTURE.read_text()), tmp_path)
+    doc = ingestion.ParsedDocument("d1", "paper.pdf", "t", blocks)
+    llm.budget.spent_usd = llm.budget.cap_usd
+    assert ingestion.caption_figures(doc, llm, "openai/gpt-5.4-nano", max_figures=5) == 0
+    assert fake_openrouter.requests == []

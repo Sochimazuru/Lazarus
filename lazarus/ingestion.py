@@ -18,9 +18,24 @@ from pathlib import Path
 
 import httpx
 
+from lazarus.llm import BudgetExceededError, OpenRouterClient
+
 log = logging.getLogger(__name__)
 
 TEXT_SUFFIXES = {".md", ".markdown", ".txt"}
+MAX_IMAGE_BYTES = 4_000_000
+IMAGE_MIME = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+}
+CAPTION_PROMPT = (
+    "You are reading a figure from a machine-learning paper. Describe what it shows in at "
+    "most 120 words: axes, series, the key numbers you can read, and any sign of failure "
+    "(divergence, plateau, gap to a target or baseline). Report only what is visible.\n"
+    "Existing caption: {caption}"
+)
 
 
 @dataclass
@@ -159,3 +174,37 @@ def parse_text(path: Path) -> ParsedDocument:
             Block("text", para.lstrip("# ").strip() if level else para, 1, heading_level=level)
         )
     return ParsedDocument(doc_id_for(path), str(path), _title(blocks, path.stem), blocks)
+
+
+def caption_figures(
+    doc: ParsedDocument, llm: OpenRouterClient, model: str, max_figures: int
+) -> int:
+    """Append a VLM description to each figure/table block. Returns how many were captioned.
+
+    Stops quietly when the spend budget is reached: the MinerU caption is kept as is.
+    """
+    done = 0
+    for block in doc.figures[:max_figures]:
+        path = block.image_path
+        if path is None or not path.exists() or path.stat().st_size > MAX_IMAGE_BYTES:
+            continue
+        mime = IMAGE_MIME.get(path.suffix.lower(), "image/jpeg")
+        data = base64.b64encode(path.read_bytes()).decode()
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": CAPTION_PROMPT.format(caption=block.text or "none")},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}},
+                ],
+            }
+        ]
+        try:
+            description = llm.chat(model, messages, max_tokens=300).strip()
+        except BudgetExceededError as exc:
+            log.warning("figure captioning stopped: %s", exc)
+            break
+        if description:
+            block.text = f"{block.text}\n[Figure description] {description}".strip()
+            done += 1
+    return done
