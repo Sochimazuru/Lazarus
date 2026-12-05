@@ -1,0 +1,9 @@
+[
+  {"type": "text", "text": "Why Our Sparse Transformer Missed Its Target", "text_level": 1, "page_idx": 0},
+  {"type": "text", "text": "SparseNet reached 71.2% top-1 accuracy on ImageNet, short of the 80% target.", "page_idx": 0},
+  {"type": "text", "text": "The authors attribute the gap to optimisation instability caused by the sparse attention mask.", "page_idx": 1},
+  {"type": "image", "img_path": "images/fig1.jpg", "image_caption": ["Figure 1: Training loss diverges after epoch 40."], "image_footnote": [], "page_idx": 1},
+  {"type": "table", "img_path": "images/tab1.jpg", "table_caption": ["Table 1: Accuracy"], "table_body": "<table><tr><td>SparseNet</td><td>71.2</td></tr></table>", "page_idx": 2},
+  {"type": "equation", "text": "$$L = -\\sum y \\log p$$", "text_format": "latex", "page_idx": 2},
+  {"type": "text", "text": "   ", "page_idx": 2}
+]

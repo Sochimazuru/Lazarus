@@ -1,0 +1,76 @@
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import httpx
+
+from lazarus import ingestion
+
+FIXTURE = Path(__file__).parent / "fixtures" / "content_list.json"
+
+
+def test_blocks_from_content_list_normalises_mineru_output(tmp_path):
+    blocks = ingestion.blocks_from_content_list(json.loads(FIXTURE.read_text()), tmp_path)
+    assert [b.kind for b in blocks] == ["text", "text", "text", "image", "table", "equation"]
+    assert blocks[1].page == 1 and blocks[2].page == 2
+    assert "71.2%" in blocks[1].text
+    assert blocks[3].image_path == tmp_path / "images" / "fig1.jpg"
+    assert "Training loss diverges" in blocks[3].text
+    assert "SparseNet" in blocks[4].text
+
+
+def test_parse_pdf_local_runs_mineru_cli(tmp_path, monkeypatch):
+    pdf = tmp_path / "paper.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        out = Path(cmd[cmd.index("-o") + 1]) / "paper" / "auto"
+        out.mkdir(parents=True)
+        shutil.copy(FIXTURE, out / "paper_content_list.json")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(ingestion.subprocess, "run", fake_run)
+    doc = ingestion.parse_pdf_local(pdf, tmp_path / "out")
+    assert calls[0][:3] == ["mineru", "-p", str(pdf)]
+    assert doc.title == "Why Our Sparse Transformer Missed Its Target"
+    assert len(doc.figures) == 2
+    assert doc.doc_id == ingestion.doc_id_for(pdf)
+
+
+def test_parse_pdf_remote_saves_images(tmp_path, monkeypatch):
+    pdf = tmp_path / "paper.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    payload = {
+        "results": {
+            "paper": {
+                "content_list": FIXTURE.read_text(),
+                "images": {"fig1.jpg": "data:image/jpeg;base64,/9j/AA=="},
+            }
+        }
+    }
+
+    def fake_post(url, **kwargs):
+        assert url == "http://pod:8000/file_parse"
+        return httpx.Response(200, json=payload, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(ingestion.httpx, "post", fake_post)
+    doc = ingestion.parse_pdf_remote(pdf, "http://pod:8000/", tmp_path)
+    assert (tmp_path / "paper" / "images" / "fig1.jpg").read_bytes() == b"\xff\xd8\xff\x00"
+    assert doc.figures[0].image_path.exists()
+
+
+def test_parse_text_splits_markdown(tmp_path):
+    note = tmp_path / "note.md"
+    note.write_text("# Failed run\n\nLoss went NaN at step 3k.\n\n## Cause\n\nLR too high.")
+    doc = ingestion.parse_text(note)
+    assert doc.title == "Failed run"
+    assert [b.text for b in doc.blocks] == [
+        "Failed run",
+        "Loss went NaN at step 3k.",
+        "Cause",
+        "LR too high.",
+    ]
+    assert doc.blocks[2].heading_level == 2

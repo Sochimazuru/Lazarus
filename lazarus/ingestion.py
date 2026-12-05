@@ -1,0 +1,161 @@
+"""Document parsing.
+
+PDFs go through MinerU (https://github.com/opendatalab/MinerU), either the local
+``mineru`` CLI or a ``mineru-api`` server (for example one running on a RunPod GPU).
+Both produce MinerU's ``content_list`` JSON, which we normalise into ``Block`` objects.
+Markdown and plain-text files (such as Obsidian notes) are split on blank lines.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import logging
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import httpx
+
+log = logging.getLogger(__name__)
+
+TEXT_SUFFIXES = {".md", ".markdown", ".txt"}
+
+
+@dataclass
+class Block:
+    kind: str  # text | image | table | equation
+    text: str
+    page: int
+    image_path: Path | None = None
+    heading_level: int = 0
+
+
+@dataclass
+class ParsedDocument:
+    doc_id: str
+    source: str
+    title: str
+    blocks: list[Block] = field(default_factory=list)
+
+    @property
+    def figures(self) -> list[Block]:
+        return [b for b in self.blocks if b.image_path is not None]
+
+
+def doc_id_for(path: Path) -> str:
+    """Stable id from file content, so re-uploading the same file is idempotent."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+
+
+def _join(parts: object) -> str:
+    if isinstance(parts, list):
+        return " ".join(str(p) for p in parts if p).strip()
+    return str(parts or "").strip()
+
+
+def blocks_from_content_list(items: list[dict], base_dir: Path) -> list[Block]:
+    """Normalise MinerU content_list items into Blocks."""
+    blocks: list[Block] = []
+    for item in items:
+        kind = item.get("type", "text")
+        page = int(item.get("page_idx", 0)) + 1
+        img = item.get("img_path")
+        image_path = (base_dir / img) if img else None
+        if kind == "image":
+            text = _join(item.get("image_caption")) + " " + _join(item.get("image_footnote"))
+        elif kind == "table":
+            text = " ".join(
+                [
+                    _join(item.get("table_caption")),
+                    item.get("table_body") or "",
+                    _join(item.get("table_footnote")),
+                ]
+            )
+        elif kind == "list":
+            text = "\n".join(item.get("list_items") or []) or _join(item.get("text"))
+        else:
+            text = _join(item.get("text"))
+            kind = "equation" if kind == "equation" else "text"
+        text = text.strip()
+        if not text and image_path is None:
+            continue
+        blocks.append(
+            Block(
+                kind=kind if kind in {"image", "table", "equation"} else "text",
+                text=text,
+                page=page,
+                image_path=image_path,
+                heading_level=int(item.get("text_level") or 0),
+            )
+        )
+    return blocks
+
+
+def _title(blocks: list[Block], fallback: str) -> str:
+    for b in blocks:
+        if b.kind == "text" and b.heading_level == 1:
+            return b.text[:200]
+    return fallback
+
+
+def parse_pdf_local(path: Path, out_dir: Path, backend: str = "pipeline") -> ParsedDocument:
+    """Run the local ``mineru`` CLI and load its content_list output."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = ["mineru", "-p", str(path), "-o", str(out_dir), "-b", backend]
+    log.info("running %s", " ".join(cmd))
+    subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=3600)
+    matches = sorted(out_dir.rglob(f"{path.stem}_content_list.json"))
+    if not matches:
+        raise RuntimeError(f"MinerU produced no content_list for {path}")
+    content_list = matches[0]
+    items = json.loads(content_list.read_text(encoding="utf-8"))
+    blocks = blocks_from_content_list(items, content_list.parent)
+    return ParsedDocument(doc_id_for(path), str(path), _title(blocks, path.stem), blocks)
+
+
+def parse_pdf_remote(
+    path: Path, api_url: str, out_dir: Path, backend: str = "pipeline", timeout: float = 1800
+) -> ParsedDocument:
+    """Send a PDF to a ``mineru-api`` server (``POST /file_parse``) and save its images."""
+    with path.open("rb") as fh:
+        resp = httpx.post(
+            f"{api_url.rstrip('/')}/file_parse",
+            files={"files": (path.name, fh, "application/pdf")},
+            data={
+                "backend": backend,
+                "return_content_list": "true",
+                "return_images": "true",
+                "return_md": "false",
+            },
+            timeout=timeout,
+        )
+    resp.raise_for_status()
+    results = resp.json()["results"]
+    result = results.get(path.stem) or next(iter(results.values()))
+    items = result["content_list"]
+    if isinstance(items, str):
+        items = json.loads(items)
+    image_dir = out_dir / path.stem
+    (image_dir / "images").mkdir(parents=True, exist_ok=True)
+    for name, data_uri in (result.get("images") or {}).items():
+        payload = data_uri.split(",", 1)[-1]
+        (image_dir / "images" / name).write_bytes(base64.b64decode(payload))
+    blocks = blocks_from_content_list(items, image_dir)
+    return ParsedDocument(doc_id_for(path), str(path), _title(blocks, path.stem), blocks)
+
+
+def parse_text(path: Path) -> ParsedDocument:
+    """Split a Markdown/text file into paragraph blocks; '#' lines become headings."""
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    blocks: list[Block] = []
+    for para in raw.split("\n\n"):
+        para = para.strip()
+        if not para:
+            continue
+        level = len(para) - len(para.lstrip("#")) if para.startswith("#") else 0
+        blocks.append(
+            Block("text", para.lstrip("# ").strip() if level else para, 1, heading_level=level)
+        )
+    return ParsedDocument(doc_id_for(path), str(path), _title(blocks, path.stem), blocks)
