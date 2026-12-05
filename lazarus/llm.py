@@ -143,3 +143,43 @@ class OpenRouterClient:
             self.budget.cap_usd,
         )
         return data["choices"][0]["message"]["content"] or ""
+
+
+@dataclass
+class OpenAICompatClient:
+    """Chat client for a self-hosted OpenAI-compatible server (e.g. vLLM on a RunPod pod).
+
+    There is no per-token bill here: the cost is the pod's time, which ``runpod.gpu_pod``
+    caps. Same ``chat`` signature as ``OpenRouterClient``.
+    """
+
+    base_url: str
+    http: httpx.Client = field(default_factory=lambda: httpx.Client(timeout=300))
+    max_attempts: int = 3
+    calls: int = 0
+
+    def chat(
+        self, model: str, messages: list[dict], max_tokens: int = 800, json_mode: bool = False
+    ) -> str:
+        body: dict = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": 0,
+        }
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
+        url = f"{self.base_url.rstrip('/')}/v1/chat/completions"
+        for attempt in range(1, self.max_attempts + 1):
+            try:
+                resp = self.http.post(url, json=body)
+            except httpx.TransportError:
+                if attempt == self.max_attempts:
+                    raise
+            else:
+                if resp.status_code not in RETRY_STATUS or attempt == self.max_attempts:
+                    break
+            time.sleep(2**attempt)
+        resp.raise_for_status()
+        self.calls += 1
+        return resp.json()["choices"][0]["message"]["content"] or ""

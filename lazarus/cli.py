@@ -1,4 +1,4 @@
-"""Command line: ``lazarus balance | fetch | index | query | pods | serve``."""
+"""Command line: ``lazarus balance | fetch | index | extract | query | pods | serve``."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from lazarus.config import Settings
 from lazarus.ingestion import TEXT_SUFFIXES
 from lazarus.llm import Budget, OpenRouterClient
 from lazarus.observability import configure_logging
-from lazarus.runpod import RunPodClient, cleanup_pods, mineru_pod
+from lazarus.runpod import LLM_MODEL, RunPodClient, cleanup_pods, llm_pod, mineru_pod
 
 SKIP_DIRS = {".obsidian", ".git", ".trash", "node_modules"}
 
@@ -110,7 +110,7 @@ def cmd_index(settings: Settings, args: argparse.Namespace) -> None:
     embedder = Embedder(settings.embedding_model)
     store = _store(settings, embedder)
     llm = None if args.no_llm else _llm(settings)
-    indexer = Indexer(settings, store, embedder, llm)
+    indexer = Indexer(settings, store, embedder, llm, extract=not args.no_graph)
     for f in files:
         try:
             report = indexer.index(f, work_dir)
@@ -120,6 +120,34 @@ def cmd_index(settings: Settings, args: argparse.Namespace) -> None:
         print(json.dumps(dataclasses.asdict(report)))
     if llm:
         print(f"OpenRouter spend this run: ${llm.budget.spent_usd:.4f}")
+
+
+def cmd_extract(settings: Settings, args: argparse.Namespace) -> None:
+    """Graph extraction for chunks indexed without it, via OpenRouter or a vLLM pod."""
+    from lazarus.embedding import Embedder
+    from lazarus.indexer import extract_pending
+    from lazarus.llm import OpenAICompatClient
+
+    store = _store(settings, Embedder(settings.embedding_model))
+    pending = len(store.pending_graph_chunks(limit=args.limit))
+    print(f"{pending} chunks waiting for graph extraction")
+    if not pending:
+        return
+    if args.gpu:
+        if not settings.runpod_key:
+            sys.exit("--gpu needs RUNPOD_KEY")
+        with llm_pod(RunPodClient(settings.runpod_key), settings) as url:
+            report = extract_pending(
+                store, OpenAICompatClient(url), LLM_MODEL, args.workers, args.limit
+            )
+    else:
+        llm = _llm(settings)
+        if llm is None:
+            sys.exit("OPENROUTER_KEY is not set")
+        report = extract_pending(store, llm, settings.llm_model, args.workers, args.limit)
+        print(f"OpenRouter spend this run: ${llm.budget.spent_usd:.4f}")
+    print(json.dumps(dataclasses.asdict(report)))
+    print(json.dumps(store.stats(), default=str))
 
 
 def cmd_query(settings: Settings, args: argparse.Namespace) -> None:
@@ -170,6 +198,13 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("paths", nargs="+")
     p.add_argument("--gpu", action="store_true", help="parse PDFs on a temporary RunPod pod")
     p.add_argument("--no-llm", action="store_true", help="skip captioning and graph extraction")
+    p.add_argument(
+        "--no-graph", action="store_true", help="caption figures but leave the graph to `extract`"
+    )
+    p = sub.add_parser("extract", help="build the knowledge graph for chunks that lack it")
+    p.add_argument("--gpu", action="store_true", help=f"run {LLM_MODEL} on a temporary pod")
+    p.add_argument("--workers", type=int, default=1, help="parallel LLM calls (32 for --gpu)")
+    p.add_argument("--limit", type=int)
     p = sub.add_parser("query", help="ask why a project failed")
     p.add_argument("text")
     p.add_argument("-k", type=int, default=8)
@@ -185,6 +220,7 @@ def main(argv: list[str] | None = None) -> None:
         "balance": cmd_balance,
         "fetch": cmd_fetch,
         "index": cmd_index,
+        "extract": cmd_extract,
         "query": cmd_query,
         "pods": cmd_pods,
         "serve": cmd_serve,

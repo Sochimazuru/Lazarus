@@ -88,3 +88,35 @@ def test_index_without_budget_keeps_chunks_searchable(tmp_path, dsn, settings, e
     report = Indexer(settings, store, embedder, llm).index(note, tmp_path)
     assert report.chunks == 1 and report.extraction_skipped == 1
     assert store.stats()["chunks"] == 1
+
+
+def test_index_without_graph_then_extract_pending(
+    tmp_path, monkeypatch, dsn, settings, embedder, llm, fake_openrouter
+):
+    from lazarus.indexer import extract_pending
+
+    _fake_mineru(monkeypatch)
+    pdf = tmp_path / "paper.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    store = Store(dsn, embedder.model_name, embedder.dim)
+    Indexer(settings, store, embedder, llm, extract=False).index(pdf, tmp_path / "work")
+    pending = store.pending_graph_chunks()
+    assert pending and fake_openrouter.requests == []
+
+    fake_openrouter.replies.extend([GRAPH] * len(pending))
+    report = extract_pending(store, llm, settings.llm_model, workers=2)
+    assert report.chunks == len(pending) and report.failed == 0
+    assert store.pending_graph_chunks() == []
+    assert store.triples_for("SparseNet")
+    # Resumable: nothing left, so a second run makes no calls.
+    calls = len(fake_openrouter.requests)
+    assert extract_pending(store, llm, settings.llm_model).chunks == 0
+    assert len(fake_openrouter.requests) == calls
+
+
+def test_reference_sections_are_not_sent_for_extraction():
+    from lazarus.indexer import wants_graph
+
+    assert not wants_graph("References\n[1] A. Author. Some paper. 2025.")
+    assert not wants_graph("7 Acknowledgements\nWe thank ...")
+    assert wants_graph("5 Results\nSparseNet missed the 80% target.")

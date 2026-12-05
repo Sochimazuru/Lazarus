@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -15,7 +17,7 @@ from lazarus.config import Settings
 from lazarus.embedding import Embedder
 from lazarus.extraction import Entity, Relation, build_prompt, extract_graph
 from lazarus.ingestion import Block, ParsedDocument
-from lazarus.llm import BudgetExceededError, OpenRouterClient
+from lazarus.llm import BudgetExceededError, OpenAICompatClient, OpenRouterClient
 from lazarus.storage import Store
 
 log = logging.getLogger(__name__)
@@ -88,14 +90,121 @@ class IndexReport:
     seconds: float
 
 
+# Sections with nothing to say about why a project failed; their chunks stay searchable but
+# are not sent for graph extraction.
+SKIP_GRAPH = re.compile(r"^\W*(\d+\.?\s*)?(references|bibliography|acknowledge?ments?)\b", re.I)
+
+
+def wants_graph(text: str) -> bool:
+    return not SKIP_GRAPH.match(text.lstrip().split("\n", 1)[0])
+
+
+def _cache_key(model: str, text: str) -> str:
+    return hashlib.sha256(f"{model}\n{build_prompt(text)}".encode()).hexdigest()
+
+
+def _cached_graph(store: Store, key: str) -> tuple[list[Entity], list[Relation]] | None:
+    cached = store.cache_get(key)
+    if cached is None:
+        return None
+    return (
+        [Entity(**e) for e in cached["entities"]],
+        [Relation(**r) for r in cached["relations"]],
+    )
+
+
+def _cache_graph(store: Store, key: str, entities: list[Entity], relations: list[Relation]):
+    store.cache_set(
+        key,
+        {"entities": [asdict(e) for e in entities], "relations": [asdict(r) for r in relations]},
+    )
+
+
+@dataclass
+class ExtractReport:
+    chunks: int = 0
+    skipped: int = 0
+    cached: int = 0
+    failed: int = 0
+    entities: int = 0
+    relations: int = 0
+    seconds: float = 0.0
+    stopped: str = ""
+
+
+def extract_pending(
+    store: Store,
+    llm: OpenRouterClient | OpenAICompatClient,
+    model: str,
+    workers: int = 1,
+    limit: int | None = None,
+    batch: int = 128,
+) -> ExtractReport:
+    """Extract the graph for every chunk not done yet; resumable and cached.
+
+    LLM calls run ``workers`` at a time (a vLLM server batches them); database writes stay
+    on this thread. Reference and acknowledgement sections are marked done without a call.
+    """
+    report, start, after = ExtractReport(), time.perf_counter(), 0
+    with ThreadPoolExecutor(workers) as pool:
+        while limit is None or report.chunks < limit:
+            size = batch if limit is None else min(batch, limit - report.chunks)
+            chunks = store.pending_graph_chunks(after, size)
+            if not chunks:
+                break
+            after = chunks[-1].id
+            todo = []
+            for c in chunks:
+                report.chunks += 1
+                if not wants_graph(c.content):
+                    store.mark_graph_done([c.id])
+                    report.skipped += 1
+                    continue
+                key = _cache_key(model, c.content)
+                graph = _cached_graph(store, key)
+                if graph is not None:
+                    report.cached += 1
+                    store.add_graph(c.doc_id, c.id, *graph)
+                else:
+                    todo.append((c, key))
+            futures = [pool.submit(extract_graph, c.content, llm, model) for c, _ in todo]
+            for (chunk, key), future in zip(todo, futures, strict=True):
+                try:
+                    entities, relations = future.result()
+                except BudgetExceededError as exc:
+                    report.stopped = str(exc)
+                    for f in futures:
+                        f.cancel()
+                    break
+                except Exception as exc:  # a bad reply must not stop a long run
+                    log.warning("extraction failed for chunk %d: %s", chunk.id, exc)
+                    report.failed += 1
+                    continue
+                _cache_graph(store, key, entities, relations)
+                store.add_graph(chunk.doc_id, chunk.id, entities, relations)
+                report.entities += len(entities)
+                report.relations += len(relations)
+            if report.stopped:
+                break
+            log.info("graph extraction: %s", asdict(report))
+    report.seconds = round(time.perf_counter() - start, 1)
+    return report
+
+
 class Indexer:
     def __init__(
-        self, settings: Settings, store: Store, embedder: Embedder, llm: OpenRouterClient | None
+        self,
+        settings: Settings,
+        store: Store,
+        embedder: Embedder,
+        llm: OpenRouterClient | None,
+        extract: bool = True,
     ):
         self.settings = settings
         self.store = store
         self.embedder = embedder
         self.llm = llm
+        self.extract = extract  # False: captions only; run ``extract_pending`` later
 
     def parse(self, path: Path, work_dir: Path) -> ParsedDocument:
         suffix = path.suffix.lower()
@@ -114,22 +223,12 @@ class Indexer:
 
     def _graph(self, text: str) -> tuple[list[Entity], list[Relation]]:
         model = self.settings.llm_model
-        key = hashlib.sha256(f"{model}\n{build_prompt(text)}".encode()).hexdigest()
-        cached = self.store.cache_get(key)
-        if cached is not None:
-            return (
-                [Entity(**e) for e in cached["entities"]],
-                [Relation(**r) for r in cached["relations"]],
-            )
-        entities, relations = extract_graph(text, self.llm, model)
-        self.store.cache_set(
-            key,
-            {
-                "entities": [asdict(e) for e in entities],
-                "relations": [asdict(r) for r in relations],
-            },
-        )
-        return entities, relations
+        key = _cache_key(model, text)
+        graph = _cached_graph(self.store, key)
+        if graph is None:
+            graph = extract_graph(text, self.llm, model)
+            _cache_graph(self.store, key, *graph)
+        return graph
 
     def index(self, path: Path, work_dir: Path, source: str | None = None) -> IndexReport:
         start = time.perf_counter()
@@ -144,13 +243,16 @@ class Indexer:
         self.store.replace_document(doc.doc_id, source or doc.source, doc.title)
 
         n_entities = n_relations = skipped = 0
-        budget_left = self.llm is not None
+        budget_left = self.llm is not None and self.extract
         for chunk, vector in zip(chunks, vectors, strict=True):
             chunk_id = self.store.add_chunk(
                 doc.doc_id, chunk.page, chunk.modality, chunk.text, vector
             )
             if not budget_left:
                 skipped += 1
+                continue
+            if not wants_graph(chunk.text):
+                self.store.mark_graph_done([chunk_id])
                 continue
             try:
                 entities, relations = self._graph(chunk.text)

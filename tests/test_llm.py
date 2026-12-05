@@ -48,3 +48,22 @@ def test_retries_on_rate_limit(monkeypatch, fake_openrouter):
     )
     assert client.chat(MODEL, [{"role": "user", "content": "hi"}]) == "ok"
     assert limited == []
+
+
+def test_openai_compat_client_posts_to_v1_chat_completions():
+    import httpx
+
+    from lazarus.llm import OpenAICompatClient
+
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+
+    client = OpenAICompatClient(
+        "http://pod:8000/", httpx.Client(transport=httpx.MockTransport(handler))
+    )
+    assert client.chat("m", [{"role": "user", "content": "hi"}], json_mode=True) == "{}"
+    assert str(seen[0].url) == "http://pod:8000/v1/chat/completions"
+    assert b'"json_object"' in seen[0].content and client.calls == 1

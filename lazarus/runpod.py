@@ -1,6 +1,6 @@
-"""Ephemeral RunPod GPU pods for MinerU parsing, with spend guardrails.
+"""Ephemeral RunPod GPU pods (MinerU parsing, vLLM extraction), with spend guardrails.
 
-A pod exists only inside ``mineru_pod()``. Guardrails, in order:
+A pod exists only inside ``gpu_pod()`` (``mineru_pod()`` / ``llm_pod()``). Guardrails:
 1. refuse to start unless the account balance covers the worst case (hourly cap x time
    cap) and still leaves ``runpod_min_balance_usd``;
 2. only GPU types from ``GPU_TYPES``, and delete the pod at once if its price is over the cap;
@@ -17,7 +17,7 @@ import secrets
 import signal
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
@@ -39,11 +39,55 @@ GPU_TYPES = [
 ]
 IMAGE = "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04"
 PORT = 8000
-PACKAGES = '"mineru[core]==3.4.5" six torch==2.8.0 torchvision==0.23.0'
-TORCH_INDEX = "https://download.pytorch.org/whl/cu126"
-LOG_PORT = 8001  # the pod serves its setup and MinerU logs here, for debugging
+LOG_PORT = 8001  # the pod serves its setup and service logs here, for debugging
 START_MARK = "=== container start"
-FATAL_LOG_SIGNS = ("mineru-api: command not found", "Traceback (most recent call last)")
+FATAL_LOG_SIGNS = ("command not found", "Traceback (most recent call last)")
+# Open model for graph extraction on a pod; small enough for a 16 GB card.
+LLM_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
+
+
+@dataclass(frozen=True)
+class PodRecipe:
+    """What a pod installs and serves, and how to tell that the service is ready."""
+
+    label: str
+    setup: str  # shell commands; output goes to /logs/setup.log
+    serve: str  # foreground command; output goes to /logs/service.log
+    ready_path: str
+    ready: Callable[[httpx.Response], bool]
+
+
+# uv resolves these sets in seconds where pip backtracks for 10+ minutes. torch is pinned to
+# CUDA 12 builds: PyPI's default wheels target CUDA 13, which needs a newer driver than many
+# community hosts have. libgl1/libglib2.0 are needed by OpenCV, which MinerU imports.
+UV = "pip install -q uv && uv pip install --system --break-system-packages"
+MINERU = PodRecipe(
+    label="MinerU",
+    setup=(
+        "apt-get update -qq && apt-get install -y -qq libgl1 libglib2.0-0; "
+        f'{UV} "mineru[core]==3.4.5" six torch==2.8.0 torchvision==0.23.0 '
+        "--extra-index-url https://download.pytorch.org/whl/cu126 "
+        "--index-strategy unsafe-best-match"
+    ),
+    serve=f"MINERU_MODEL_SOURCE=huggingface mineru-api --host 0.0.0.0 --port {PORT}",
+    ready_path="/health",  # 200 + "healthy" only once mineru-api's task manager runs
+    ready=lambda r: r.status_code == 200 and r.json().get("status") == "healthy",
+)
+VLLM = PodRecipe(
+    label="vLLM",
+    setup=(
+        "nvidia-smi; "
+        f"{UV} vllm==0.11.0 torch==2.8.0 "
+        "--extra-index-url https://download.pytorch.org/whl/cu128 "
+        "--index-strategy unsafe-best-match"
+    ),
+    serve=(
+        f"vllm serve {LLM_MODEL} --host 0.0.0.0 --port {PORT} --max-model-len 8192 "
+        "--gpu-memory-utilization 0.90 --max-num-seqs 64"
+    ),
+    ready_path="/v1/models",
+    ready=lambda r: r.status_code == 200 and LLM_MODEL in r.text,
+)
 
 DEPLOY = """mutation Deploy($input: PodFindAndDeployOnDemandInput!) {
   podFindAndDeployOnDemand(input: $input) { id name costPerHr desiredStatus }
@@ -110,25 +154,18 @@ class RunPodClient:
         return any(p.get("id") == pod_id for p in self.list_pods())
 
 
-def pod_spec(name: str, max_minutes: float) -> dict:
+def pod_spec(name: str, max_minutes: float, recipe: PodRecipe = MINERU) -> dict:
     # The dead-man switch uses the pod-scoped key RunPod injects as RUNPOD_API_KEY.
-    # libgl1/libglib2.0 are needed by OpenCV, which MinerU imports. uv resolves MinerU's
-    # dependencies in seconds where pip backtracks for 10+ minutes; torch is pinned to a
-    # CUDA 12.6 build because PyPI's default wheel targets CUDA 13, which needs a newer
-    # driver than many community hosts have.
     # Logs are appended and every container start is marked, so a restart loop shows up
     # and only the latest attempt is judged.
     script = (
         "mkdir -p /logs; "
-        f'echo "{START_MARK} $(date -u +%T)" | tee -a /logs/setup.log >> /logs/mineru.log; '
+        f'echo "{START_MARK} $(date -u +%T)" | tee -a /logs/setup.log >> /logs/service.log; '
         f"(python -m http.server {LOG_PORT} -d /logs >/dev/null 2>&1 &); "
         f"(sleep {int(max_minutes * 60)}; runpodctl remove pod $RUNPOD_POD_ID) & "
-        "{ apt-get update -qq && apt-get install -y -qq libgl1 libglib2.0-0; "
-        f"pip install -q uv && uv pip install --system --break-system-packages {PACKAGES} "
-        f"--extra-index-url {TORCH_INDEX} --index-strategy unsafe-best-match; "
-        '} >> /logs/setup.log 2>&1; echo "setup exit $?" >> /logs/setup.log; '
-        f"MINERU_MODEL_SOURCE=huggingface mineru-api --host 0.0.0.0 --port {PORT} "
-        ">> /logs/mineru.log 2>&1"
+        f"{{ {recipe.setup}; }} >> /logs/setup.log 2>&1; "
+        'echo "setup exit $?" >> /logs/setup.log; '
+        f"{recipe.serve} >> /logs/service.log 2>&1"
     )
     return {
         "name": name,
@@ -144,12 +181,12 @@ def pod_spec(name: str, max_minutes: float) -> dict:
 
 
 def pod_logs(http: httpx.Client, pod_id: str, tail: int = 3000) -> str:
-    """The pod's setup and MinerU logs for its latest container start (empty if unreachable).
+    """The pod's setup and service logs for its latest container start (empty if unreachable).
 
     Earlier starts are summarised by count: a restart loop means setup keeps failing.
     """
     out = []
-    for name in ("setup.log", "mineru.log"):
+    for name in ("setup.log", "service.log"):
         try:
             resp = http.get(f"https://{pod_id}-{LOG_PORT}.proxy.runpod.net/{name}", timeout=10)
         except httpx.HTTPError:
@@ -165,8 +202,9 @@ def pod_logs(http: httpx.Client, pod_id: str, tail: int = 3000) -> str:
     return "\n".join(out)
 
 
-def _latest_mineru_log(logs: str) -> str:
-    return logs.split("--- mineru.log, latest start ---")[-1] if "mineru.log" in logs else ""
+def _latest_service_log(logs: str) -> str:
+    marker = "--- service.log, latest start ---"
+    return logs.split(marker)[-1] if marker in logs else ""
 
 
 def teardown(client: RunPodClient, pod_id: str, attempts: int = 5) -> None:
@@ -187,13 +225,14 @@ def _raise_on_sigterm(signum, frame):
 
 
 @contextmanager
-def mineru_pod(
+def gpu_pod(
     client: RunPodClient,
     settings: Settings,
+    recipe: PodRecipe,
     ready_timeout_s: float = 1200,
     poll_s: float = 10,
 ) -> Iterator[str]:
-    """Start a MinerU API pod, yield its base URL, and always terminate it afterwards."""
+    """Start a pod for ``recipe``, yield its base URL, and always terminate it afterwards."""
     cap_hr, max_min = settings.runpod_max_usd_per_hr, settings.runpod_max_minutes
     worst_case = cap_hr * max_min / 60
     balance = client.balance()
@@ -209,10 +248,10 @@ def mineru_pod(
     started = time.monotonic()
     cost_hr = cap_hr
     try:
-        pod = client.create_pod(pod_spec(POD_PREFIX + secrets.token_hex(3), max_min))
+        pod = client.create_pod(pod_spec(POD_PREFIX + secrets.token_hex(3), max_min, recipe))
         pod_id = pod["id"]
         cost_hr = float(pod.get("costPerHr") or cap_hr)
-        log.info("pod %s created at $%.3f/hr (cap $%.2f)", pod_id, cost_hr, cap_hr)
+        log.info("%s pod %s created at $%.3f/hr (cap $%.2f)", recipe.label, pod_id, cost_hr, cap_hr)
         if cost_hr > cap_hr:
             raise PodGuardError(f"pod price ${cost_hr:.3f}/hr is over the ${cap_hr:.2f} cap")
 
@@ -220,22 +259,21 @@ def mineru_pod(
         deadline = started + min(ready_timeout_s, max_min * 60)
         last_log_check = started
         while True:
-            try:  # /health is 200 + "healthy" only once mineru-api's task manager runs
-                health = client.http.get(f"{url}/health", timeout=10)
-                if health.status_code == 200 and health.json().get("status") == "healthy":
+            try:
+                if recipe.ready(client.http.get(f"{url}{recipe.ready_path}", timeout=10)):
                     break
             except (httpx.HTTPError, ValueError):
                 pass
             if time.monotonic() > deadline:
                 logs = pod_logs(client.http, pod_id)
-                raise PodGuardError(f"MinerU pod did not become ready in time\n{logs}")
+                raise PodGuardError(f"{recipe.label} pod did not become ready in time\n{logs}")
             if time.monotonic() - last_log_check > 60:  # stop paying for a pod that broke
                 last_log_check = time.monotonic()
                 logs = pod_logs(client.http, pod_id)
-                if any(sign in _latest_mineru_log(logs) for sign in FATAL_LOG_SIGNS):
-                    raise PodGuardError(f"MinerU failed to start on the pod\n{logs}")
+                if any(sign in _latest_service_log(logs) for sign in FATAL_LOG_SIGNS):
+                    raise PodGuardError(f"{recipe.label} failed to start on the pod\n{logs}")
             time.sleep(poll_s)
-        log.info("MinerU API ready at %s after %.0fs", url, time.monotonic() - started)
+        log.info("%s ready at %s after %.0fs", recipe.label, url, time.monotonic() - started)
         yield url
     finally:
         if pod_id:
@@ -244,6 +282,16 @@ def mineru_pod(
             log.info("pod %s ran %.1f min, about $%.3f", pod_id, hours * 60, hours * cost_hr)
         if on_main:
             signal.signal(signal.SIGTERM, previous)
+
+
+def mineru_pod(client: RunPodClient, settings: Settings, **kwargs):
+    """A MinerU API pod (``mineru-api``); yields its base URL."""
+    return gpu_pod(client, settings, MINERU, **kwargs)
+
+
+def llm_pod(client: RunPodClient, settings: Settings, **kwargs):
+    """A vLLM OpenAI-compatible server for ``LLM_MODEL``; yields its base URL."""
+    return gpu_pod(client, settings, VLLM, **kwargs)
 
 
 def cleanup_pods(client: RunPodClient) -> list[str]:

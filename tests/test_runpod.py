@@ -125,7 +125,7 @@ def test_cleanup_removes_only_lazarus_pods(fake, client):
 def test_pod_pins_the_mineru_version_the_client_speaks():
     # Newer MinerU releases replaced /file_parse with an async /v1/tasks API.
     args = runpod.pod_spec("lazarus-x", 45)["dockerArgs"]
-    assert '"mineru[core]==3.4.5"' in args
+    assert '"mineru[core]==3.4.5"' in args and "mineru-api" in args
     # uv, not pip (pip's resolver backtracked for 10+ minutes), and a CUDA 12 torch build.
     assert "uv pip install" in args and "torch==2.8.0" in args and "whl/cu126" in args
 
@@ -134,6 +134,12 @@ def test_pod_serves_its_logs_and_installs_opencv_deps():
     spec = runpod.pod_spec("lazarus-x", 45)
     assert spec["ports"] == "8000/http,8001/http"
     assert "libgl1" in spec["dockerArgs"] and "/logs/setup.log" in spec["dockerArgs"]
+
+
+def test_vllm_pod_serves_the_extraction_model_with_a_cuda12_torch():
+    args = runpod.pod_spec("lazarus-x", 45, runpod.VLLM)["dockerArgs"]
+    assert f"vllm serve {runpod.LLM_MODEL}" in args and "whl/cu128" in args
+    assert "mineru" not in args
 
 
 def test_broken_pod_is_dropped_as_soon_as_its_log_shows_it(fake, client, pod_settings, monkeypatch):

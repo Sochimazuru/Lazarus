@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS chunks (
     embedding vector({dim}) NOT NULL,
     tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', content)) STORED
 );
+ALTER TABLE chunks ADD COLUMN IF NOT EXISTS graph_done boolean NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS chunks_embedding_idx ON chunks
     USING hnsw (embedding vector_cosine_ops);
 CREATE INDEX IF NOT EXISTS chunks_tsv_idx ON chunks USING gin (tsv);
@@ -89,7 +90,15 @@ class Store:
         self.conn = psycopg.connect(dsn, autocommit=True)
         self.conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
         register_vector(self.conn)
+        had_graph_done = self.conn.execute(
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = 'chunks' AND column_name = 'graph_done'"
+        ).fetchone()
         self.conn.execute(SCHEMA.format(dim=int(dim)))
+        if not had_graph_done:  # older index: chunks that already have edges are done
+            self.conn.execute(
+                "UPDATE chunks SET graph_done = true WHERE id IN (SELECT chunk_id FROM relations)"
+            )
         pinned = dict(self.conn.execute("SELECT key, value FROM meta").fetchall())
         wanted = {"embedding_model": embedding_model, "embedding_dim": str(dim)}
         if not pinned:
@@ -146,6 +155,7 @@ class Store:
                 "ELSE entities.description END",
                 [(e.name.lower(), e.name, e.type, e.description) for e in entities],
             )
+            cur.execute("UPDATE chunks SET graph_done = true WHERE id = %s", (chunk_id,))
             cur.executemany(
                 "INSERT INTO relations (doc_id, chunk_id, source, relation, target, evidence, "
                 "stated) VALUES (%s, %s, %s, %s, %s, %s, %s)",
@@ -154,6 +164,20 @@ class Store:
                     for r in relations
                 ],
             )
+
+    def mark_graph_done(self, chunk_ids: Iterable[int]) -> None:
+        self.conn.execute(
+            "UPDATE chunks SET graph_done = true WHERE id = ANY(%s)", (list(chunk_ids),)
+        )
+
+    def pending_graph_chunks(self, after_id: int = 0, limit: int | None = None) -> list[Chunk]:
+        """Chunks (id > ``after_id``) whose graph has not been extracted yet, in id order."""
+        rows = self.conn.execute(
+            "SELECT id, doc_id, page, modality, content FROM chunks "
+            "WHERE NOT graph_done AND id > %s ORDER BY id LIMIT %s",
+            (after_id, limit),
+        ).fetchall()
+        return [Chunk(*r) for r in rows]
 
     def triples_for(self, name: str) -> list[tuple[str, str, str, bool, int]]:
         """Edges touching an entity: (source, relation, target, stated, chunk_id)."""
