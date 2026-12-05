@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import pickle
+import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -91,44 +92,68 @@ def vector_map(store: Store, cache_dir: Path) -> VectorMap:
         return vmap
 
 
+def clean_title(title: str) -> str:
+    """Strip markup MinerU leaves in some titles (e.g. small caps as <sub> runs)."""
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", title or "")).strip()
+
+
 def graph_view(store: Store, chunk_ids: list[int] | None = None, limit: int = 60) -> dict:
-    """Nodes and edges for drawing: the best-connected entities overall, or (with
-    ``chunk_ids``) the entities and relations extracted from those chunks."""
+    """Nodes and edges for drawing. Names that differ only in case are one node.
+
+    Without ``chunk_ids``: hub entities, ranked by how many different papers mention them,
+    with their most frequent relations. With ``chunk_ids`` (e.g. a query's evidence): the
+    entities and relations extracted from those chunks.
+    """
     if chunk_ids:
         rows = store.conn.execute(
-            "SELECT source, relation, target, stated, doc_id FROM relations "
-            "WHERE chunk_id = ANY(%s) LIMIT %s",
-            (list(chunk_ids), limit * 3),
+            "SELECT lower(source), relation, lower(target), bool_or(stated), count(*), "
+            "min(doc_id) FROM relations WHERE chunk_id = ANY(%s) "
+            "GROUP BY 1, 2, 3 ORDER BY count(*) DESC LIMIT %s",
+            (list(chunk_ids), limit * 2),
         ).fetchall()
     else:
+        hubs = max(8, limit // 4)
         rows = store.conn.execute(
-            "WITH deg AS (SELECT name, count(*) AS n FROM ("
-            "  SELECT lower(source) AS name FROM relations UNION ALL "
-            "  SELECT lower(target) FROM relations) e GROUP BY name ORDER BY n DESC LIMIT %s) "
-            "SELECT source, relation, target, stated, doc_id FROM relations "
-            "WHERE lower(source) IN (SELECT name FROM deg) "
-            "AND lower(target) IN (SELECT name FROM deg) LIMIT %s",
-            (limit, limit * 4),
+            "WITH ends AS (SELECT lower(source) AS n, doc_id FROM relations "
+            "  UNION ALL SELECT lower(target), doc_id FROM relations), "
+            "hubs AS (SELECT n FROM ends WHERE length(n) > 2 GROUP BY n "
+            "  ORDER BY count(DISTINCT doc_id) DESC, count(*) DESC LIMIT %s) "
+            "SELECT lower(source), relation, lower(target), bool_or(stated), count(*), "
+            "min(doc_id) FROM relations "
+            "WHERE lower(source) IN (SELECT n FROM hubs) OR lower(target) IN (SELECT n FROM hubs) "
+            "GROUP BY 1, 2, 3 ORDER BY count(*) DESC LIMIT %s",
+            (hubs, limit),
         ).fetchall()
-    names = {n for r in rows for n in (r[0], r[2])}
-    types = dict(
-        store.conn.execute(
-            "SELECT name, type FROM entities WHERE key = ANY(%s)",
-            ([n.lower() for n in names],),
+    keys = {n for r in rows for n in (r[0], r[2])}
+    known = {
+        k: (name, etype)
+        for k, name, etype in store.conn.execute(
+            "SELECT key, name, type FROM entities WHERE key = ANY(%s)", (list(keys),)
         ).fetchall()
-    )
+    }
+
+    def name(key: str) -> str:
+        return known.get(key, (key, ""))[0]
+
     degree: dict[str, int] = {}
-    for s, _, t, _, _ in rows:
-        degree[s] = degree.get(s, 0) + 1
-        degree[t] = degree.get(t, 0) + 1
+    for s_, _, t, _, n, _ in rows:
+        degree[s_] = degree.get(s_, 0) + n
+        degree[t] = degree.get(t, 0) + n
     return {
         "nodes": [
-            {"id": n, "type": types.get(n, "Other"), "degree": degree.get(n, 0)}
-            for n in sorted(names)
+            {"id": name(k), "type": known.get(k, ("", "Other"))[1], "degree": degree.get(k, 0)}
+            for k in sorted(keys)
         ],
         "edges": [
-            {"source": s, "relation": r, "target": t, "stated": st, "doc_id": d}
-            for s, r, t, st, d in rows
+            {
+                "source": name(s_),
+                "relation": r,
+                "target": name(t),
+                "stated": st,
+                "count": n,
+                "doc_id": d,
+            }
+            for s_, r, t, st, n, d in rows
         ],
     }
 
@@ -163,7 +188,7 @@ def render_snapshots(
     import networkx as nx
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    titles = titles or {}
+    titles = {k: clean_title(v) for k, v in (titles or {}).items()}
     docs = sorted(set(vmap.doc_ids))
     cmap = plt.get_cmap("tab20")
     colour = {d: cmap(i % 20) for i, d in enumerate(docs)}
@@ -236,8 +261,8 @@ def render_snapshots(
 
     stats = store.stats()
     draw_graph(
-        graph_view(store, limit=45),
-        f"Lazarus knowledge graph: the 45 most connected of {stats['entities']:,} entities "
+        graph_view(store, limit=70),
+        f"Lazarus knowledge graph: entities shared by the most papers, of {stats['entities']:,} "
         f"({stats['relations']:,} relations; solid = stated by authors, dashed = inferred)",
         out_dir / "knowledge_graph.png",
     )

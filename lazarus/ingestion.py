@@ -12,6 +12,7 @@ import base64
 import hashlib
 import json
 import logging
+import re
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -120,7 +121,8 @@ def blocks_from_content_list(items: list[dict], base_dir: Path) -> list[Block]:
 def _title(blocks: list[Block], fallback: str) -> str:
     for b in blocks:
         if b.kind == "text" and b.heading_level == 1:
-            return b.text[:200]
+            text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", b.text)).strip()
+            return text[:200] or fallback
     return fallback
 
 

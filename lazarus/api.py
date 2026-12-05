@@ -39,7 +39,7 @@ from lazarus.llm import Budget, BudgetExceededError, OpenRouterClient
 from lazarus.observability import Metrics, configure_logging
 from lazarus.retrieval import keyword_search, matching_entities, retrieve
 from lazarus.storage import Store
-from lazarus.viz import graph_view, vector_map
+from lazarus.viz import clean_title, graph_view, vector_map
 
 log = logging.getLogger(__name__)
 
@@ -202,7 +202,10 @@ def create_app(
     def viz_vectors() -> dict:
         """Every chunk as a point on the 2-D map of the embedding space."""
         vmap = vector_map(store, viz_dir)
-        titles = dict(store.conn.execute("SELECT id, title FROM documents").fetchall())
+        titles = {
+            k: clean_title(v)
+            for k, v in store.conn.execute("SELECT id, title FROM documents").fetchall()
+        }
         return {
             "method": vmap.method,
             "dimensions": store.dim,
