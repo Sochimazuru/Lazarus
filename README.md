@@ -42,11 +42,12 @@ Every paid call is checked **before** it is sent:
 |---|---|---|
 | OpenRouter | Per-process spend cap, worst-case estimate from list price | $0.50 (`LAZARUS_MAX_SPEND_USD`) |
 | OpenRouter | Refuse when account credit falls below a floor | $0.50 (`LAZARUS_MIN_CREDIT_USD`) |
-| OpenRouter | Extraction results cached in Postgres; re-indexing is free | always on |
+| OpenRouter | Extraction results and figure captions cached in Postgres; re-indexing is free | always on |
 | RunPod | Refuse to start unless balance covers the worst case plus a reserve | $1.00 reserve (`LAZARUS_RUNPOD_MIN_BALANCE_USD`) |
 | RunPod | Price cap; an over-cap pod is deleted at once | $0.40/hr (`LAZARUS_RUNPOD_MAX_USD_PER_HR`) |
 | RunPod | Time cap with an in-pod dead-man switch | 45 min (`LAZARUS_RUNPOD_MAX_MINUTES`) |
 | RunPod | Pod always terminated and checked gone after use; `lazarus pods --cleanup` sweeps leftovers | always on |
+| RunPod | A pod whose own log shows its service failed to start is dropped within a minute | always on |
 
 When the OpenRouter budget runs out during indexing, graph extraction stops but chunks stay
 searchable. Over-budget queries return HTTP 402. Check balances any time with `lazarus balance`.
@@ -67,13 +68,47 @@ Install `.[parse]` to run MinerU locally. Without it, use `--gpu` to parse on a 
 ## Command line
 
 ```bash
+lazarus fetch --limit 50                      # recent arXiv papers reporting failures (last 91 days)
 lazarus index paper.md notes/                 # files or folders, e.g. an Obsidian vault
-lazarus index --gpu papers/*.pdf              # MinerU on a RunPod GPU; pod dropped afterwards
+lazarus index --gpu data/papers               # parse, embed and extract on RunPod pods
 lazarus index --no-llm papers/                # vectors and keyword search only, no spend
+lazarus index --no-graph papers/              # captions now, knowledge graph later
+lazarus extract --gpu --workers 64            # graph for every chunk still pending (resumable)
 lazarus query "Why did SparseNet miss its ImageNet target?"
 lazarus pods --cleanup                        # terminate any leftover lazarus- pods
 lazarus serve --port 8000                     # REST API
 ```
+
+`fetch` searches arXiv (cs.LG, cs.CL, cs.CV, cs.AI, stat.ML) for strong failure phrases
+(negative results, failed reproductions, generalisation failures), ranks candidates by
+failure signals in the title and abstract, and downloads the PDFs with a manifest.
+
+With `--gpu`, the heavy steps run on temporary pods, each dropped after use:
+
+1. **MinerU pod:** every new PDF is parsed through `mineru-api`'s task API; results are
+   saved under `data/parsed/`, so a PDF is never parsed twice.
+2. **vLLM pod:** serves the same embedding model (Qwen3-Embedding-0.6B) and an extraction
+   model (Qwen3-4B-Instruct-2507). Chunks are embedded there, then the graph is extracted 64
+   calls at a time. Extraction stops three minutes before the pod's time cap; whatever is
+   left stays pending for `lazarus extract --gpu`. Queries are embedded locally with the
+   same weights, so all vectors share one space.
+
+Figure captions use OpenRouter (images only; tables are already text) and are cached.
+
+## Pilot results (December 2026)
+
+50 arXiv papers from 5 Sep – 2 Dec 2026 (1,248 pages), chosen by `lazarus fetch` from 341
+candidates matching strong failure phrases:
+
+| Step | Where | Time | Cost |
+|---|---|---|---|
+| Parse (MinerU 3.4.5) | RTX-class pod | 44 min | $0.12 |
+| Embed + captions | vLLM pod + OpenRouter | ~25 min | $0.20 OpenRouter (tables included, since fixed) |
+| Graph extraction | vLLM pods, Qwen3-4B | ~100 min | $0.36 |
+
+Result: 5,901 chunks, 22,196 entities, 19,531 relations (85% marked as stated by the
+authors). 1,742 chunks, mostly large tables, are still pending extraction. A query costs
+about $0.002.
 
 ## REST API
 
