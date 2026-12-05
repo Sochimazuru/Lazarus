@@ -126,3 +126,30 @@ def test_metrics_counts_requests(client):
     routes = client.get("/metrics", headers=HEADERS).json()["routes"]
     assert routes["GET /status"]["requests"] == 2
     assert routes["GET /status"]["errors"] == 0
+
+
+def test_ui_is_public_and_viz_endpoints_need_the_key(client, fake_openrouter):
+    page = client.get("/ui/")
+    assert page.status_code == 200 and "Lazarus" in page.text
+    assert client.get("/viz/vectors").status_code == 401
+
+    fake_openrouter.replies.extend([GRAPH] * 20)
+    client.post("/upload", headers=HEADERS, files={"file": ("n.md", NOTE, "text/markdown")})
+    client.post(
+        "/upload",
+        headers=HEADERS,
+        files={"file": ("m.md", NOTE.replace("SparseNet", "DenseNet"), "text/markdown")},
+    )
+    vectors = client.get("/viz/vectors", headers=HEADERS).json()
+    assert vectors["method"] == "pca" and len(vectors["points"]) >= 2
+    assert {"x", "y", "doc_id", "modality", "id"} <= set(vectors["points"][0])
+
+    fake_openrouter.replies.clear()
+    fake_openrouter.replies.append("SparseNet reached 71.2% [x:1].")
+    body = client.post(
+        "/query", headers=HEADERS, json={"query": "Why did SparseNet miss?", "map": True}
+    ).json()
+    assert set(body["map_point"]) == {"x", "y"} and body["chunk_ids"]
+
+    graph = client.get("/viz/graph", headers=HEADERS).json()
+    assert {"nodes", "edges"} <= set(graph)

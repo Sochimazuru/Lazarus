@@ -1,4 +1,4 @@
-"""Command line: ``lazarus balance | fetch | index | extract | query | pods | serve``."""
+"""Command line: ``lazarus balance | fetch | index | extract | query | snapshot | pods | serve``."""
 
 from __future__ import annotations
 
@@ -305,6 +305,30 @@ def cmd_query(settings: Settings, args: argparse.Namespace) -> None:
             print(f"  {s['citation']} {s['modality']}: {s['snippet'][:120]}")
 
 
+def cmd_snapshot(settings: Settings, args: argparse.Namespace) -> None:
+    """PNG snapshots of the vector map and knowledge graph, and where a query lands."""
+    from lazarus.embedding import Embedder
+    from lazarus.retrieval import retrieve
+    from lazarus.viz import render_snapshots, vector_map
+
+    embedder = Embedder(settings.embedding_model)
+    store = _store(settings, embedder)
+    vmap = vector_map(store, Path(settings.data_dir) / "viz")
+    titles = dict(store.conn.execute("SELECT id, title FROM documents").fetchall())
+    result = retrieve(store, embedder, args.query, args.k) if args.query else None
+    paths = render_snapshots(
+        store,
+        vmap,
+        Path(args.out),
+        query=args.query,
+        query_vector=result.query_vector if result else None,
+        hit_ids=[e.chunk.id for e in result.evidence] if result else None,
+        titles=titles,
+    )
+    for p in paths:
+        print(p)
+
+
 def cmd_pods(settings: Settings, args: argparse.Namespace) -> None:
     client = RunPodClient(settings.runpod_key)
     if args.cleanup:
@@ -355,6 +379,10 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("query", help="ask why a project failed")
     p.add_argument("text")
     p.add_argument("-k", type=int, default=8)
+    p = sub.add_parser("snapshot", help="PNGs of the vector map, the graph and a query on them")
+    p.add_argument("query", nargs="?", help="also show where this query lands (no LLM call)")
+    p.add_argument("-k", type=int, default=8)
+    p.add_argument("--out", default="data/snapshots")
     p = sub.add_parser("pods", help="list RunPod pods")
     p.add_argument("--cleanup", action="store_true", help="terminate all lazarus- pods")
     p = sub.add_parser("serve", help="run the REST API")
@@ -369,6 +397,7 @@ def main(argv: list[str] | None = None) -> None:
         "index": cmd_index,
         "extract": cmd_extract,
         "query": cmd_query,
+        "snapshot": cmd_snapshot,
         "pods": cmd_pods,
         "serve": cmd_serve,
     }

@@ -26,6 +26,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.security import APIKeyHeader
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from lazarus.answer import compose_answer
@@ -38,16 +39,19 @@ from lazarus.llm import Budget, BudgetExceededError, OpenRouterClient
 from lazarus.observability import Metrics, configure_logging
 from lazarus.retrieval import keyword_search, matching_entities, retrieve
 from lazarus.storage import Store
+from lazarus.viz import graph_view, vector_map
 
 log = logging.getLogger(__name__)
 
 ALLOWED_SUFFIXES = TEXT_SUFFIXES | {".pdf"}
+STATIC_DIR = Path(__file__).parent / "static"
 MAX_DOWNLOAD_BYTES = 50_000_000
 
 
 class QueryRequest(BaseModel):
     query: str = Field(min_length=3, max_length=2000)
     k: int = Field(default=8, ge=1, le=20)
+    map: bool = Field(default=False, description="also return the query's point on /viz/vectors")
 
 
 def _download(url: str, dest_dir: Path) -> Path:
@@ -95,6 +99,7 @@ def create_app(
 
     store = store_factory()
     data_dir = Path(settings.data_dir)
+    viz_dir = data_dir / "viz"
     uploads = data_dir / "uploads"
     uploads.mkdir(parents=True, exist_ok=True)
     index_lock = threading.Lock()  # one indexing job at a time bounds memory and spend
@@ -106,6 +111,9 @@ def create_app(
             raise HTTPException(401, "invalid or missing X-API-Key")
 
     app = FastAPI(title="Lazarus", dependencies=[Depends(require_key)])
+    # The browser UI is static files, outside the key check; everything it shows comes from
+    # the API, which needs the key (entered once in the page).
+    app.mount("/ui", StaticFiles(directory=STATIC_DIR, html=True), name="ui")
     metrics = Metrics()
     log.info(
         "lazarus up: llm=%s vision=%s answer=%s embedding=%s (%d-dim) budget=$%.2f",
@@ -173,14 +181,52 @@ def create_app(
             answer = compose_answer(result, llm, settings.answer_model)
         except BudgetExceededError as exc:
             raise HTTPException(402, str(exc)) from exc
-        return {
+        body = {
             "query": req.query,
             "answer": humanize(answer.text),
             "confidence": answer.confidence,
             "sources": answer.sources,
             "retrieval_seconds": result.seconds,
             "model": settings.answer_model,
+            "chunk_ids": [e.chunk.id for e in result.evidence],
         }
+        if req.map and result.query_vector is not None:
+            try:  # where the query lands on the 2-D vector map (/viz/vectors)
+                x, y = vector_map(store, viz_dir).project(result.query_vector)[0]
+                body["map_point"] = {"x": float(x), "y": float(y)}
+            except ValueError:
+                pass
+        return body
+
+    @app.get("/viz/vectors")
+    def viz_vectors() -> dict:
+        """Every chunk as a point on the 2-D map of the embedding space."""
+        vmap = vector_map(store, viz_dir)
+        titles = dict(store.conn.execute("SELECT id, title FROM documents").fetchall())
+        return {
+            "method": vmap.method,
+            "dimensions": store.dim,
+            "points": [
+                {
+                    "id": int(cid),
+                    "x": round(float(x), 4),
+                    "y": round(float(y), 4),
+                    "doc_id": d,
+                    "modality": m,
+                }
+                for cid, (x, y), d, m in zip(
+                    vmap.chunk_ids, vmap.coords, vmap.doc_ids, vmap.modalities, strict=True
+                )
+            ],
+            "documents": titles,
+        }
+
+    @app.get("/viz/graph")
+    def viz_graph(chunk_ids: str | None = None, limit: int = 60) -> dict:
+        """Knowledge-graph nodes and edges: the most connected entities, or those extracted
+        from the given chunks (comma-separated ids, e.g. a query's ``chunk_ids``)."""
+        ids = [int(i) for i in chunk_ids.split(",") if i.strip()] if chunk_ids else None
+        return graph_view(store, ids, min(limit, 300))
 
     @app.get("/explore")
     def explore(topic: str, limit: int = 10) -> dict:

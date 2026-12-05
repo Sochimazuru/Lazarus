@@ -11,6 +11,8 @@ import re
 import time
 from dataclasses import dataclass, field
 
+import numpy as np
+
 from lazarus.embedding import Embedder
 from lazarus.storage import Chunk, Store
 
@@ -53,10 +55,13 @@ class RetrievalResult:
     evidence: list[Evidence]
     triples: list[Triple] = field(default_factory=list)
     seconds: float = 0.0
+    query_vector: np.ndarray | None = None  # for placing the query on the vector map
 
 
-def vector_search(store: Store, embedder: Embedder, query: str, k: int) -> list[Hit]:
-    vec = embedder.embed_query(query)
+def vector_search(
+    store: Store, embedder: Embedder, query: str, k: int, vec: np.ndarray | None = None
+) -> list[Hit]:
+    vec = embedder.embed_query(query) if vec is None else vec
     rows = store.conn.execute(
         "SELECT id, 1 - (embedding <=> %s) FROM chunks ORDER BY embedding <=> %s LIMIT %s",
         (vec, vec, k),
@@ -126,8 +131,9 @@ def fuse(
 def retrieve(store: Store, embedder: Embedder, query: str, k: int = 8) -> RetrievalResult:
     start = time.perf_counter()
     graph_hits, triples = graph_search(store, query, k)
+    query_vector = embedder.embed_query(query)
     hits = {
-        "vector": vector_search(store, embedder, query, k),
+        "vector": vector_search(store, embedder, query, k, query_vector),
         "keyword": keyword_search(store, query, k),
         "graph": graph_hits,
     }
@@ -144,6 +150,7 @@ def retrieve(store: Store, embedder: Embedder, query: str, k: int = 8) -> Retrie
         evidence,
         [t for t in triples if t.chunk_id in keep],
         round(time.perf_counter() - start, 3),
+        query_vector,
     )
     log.info(
         "retrieve q=%r took=%.3fs vector=%s keyword=%s graph=%s fused=%s",

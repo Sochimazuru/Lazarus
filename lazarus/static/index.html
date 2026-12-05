@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lazarus</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/plotly.js/2.35.2/plotly.min.js"></script>
+<script src="https://unpkg.com/vis-network@9.1.9/standalone/umd/vis-network.min.js"></script>
+<style>
+  :root { --bg:#f7f7f5; --panel:#fff; --ink:#1d1d1b; --muted:#6b6b66; --line:#e3e2dd;
+          --accent:#b4232a; --chip:#f0efe9; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#151513; --panel:#1f1f1c; --ink:#ecebe6; --muted:#a3a29b; --line:#33332f;
+            --accent:#ef5b61; --chip:#2a2a26; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink);
+         font:15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display:flex; gap:16px; align-items:center; padding:14px 20px;
+           border-bottom:1px solid var(--line); background:var(--panel); flex-wrap:wrap; }
+  header h1 { font-size:18px; margin:0; letter-spacing:.02em; }
+  header .stats { color:var(--muted); font-size:13px; flex:1; }
+  input, button, textarea { font:inherit; color:inherit; }
+  input[type=password], input[type=text] { background:var(--bg); border:1px solid var(--line);
+         border-radius:8px; padding:8px 10px; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:8px; padding:8px 14px;
+           cursor:pointer; }
+  button.ghost { background:var(--chip); color:var(--ink); }
+  button:disabled { opacity:.5; cursor:wait; }
+  main { display:grid; grid-template-columns: minmax(0,1fr) minmax(0,1.25fr); gap:16px;
+         padding:16px 20px; }
+  @media (max-width: 1000px) { main { grid-template-columns: 1fr; padding:12px 16px; } }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:12px;
+            padding:14px 16px; min-width:0; }
+  h2 { font-size:14px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted);
+       margin:0 0 10px; }
+  #ask { display:flex; gap:8px; }
+  #ask input { flex:1; min-width:0; }
+  #answer { white-space:pre-wrap; margin-top:12px; }
+  .cite { background:var(--chip); border-radius:5px; padding:0 4px; font-size:12px;
+          font-family:ui-monospace, monospace; cursor:pointer; }
+  .meta { color:var(--muted); font-size:13px; margin-top:8px; }
+  .src { border-top:1px solid var(--line); padding:8px 0; font-size:13px; }
+  .src b { font-family:ui-monospace, monospace; font-weight:600; }
+  .src.used b { color:var(--accent); }
+  #map { height:520px; }
+  #graph { height:520px; border-radius:8px; }
+  .tabs { display:flex; gap:6px; margin-bottom:10px; }
+  .tabs button { padding:5px 10px; font-size:13px; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .err { color:var(--accent); }
+  .stack > * + * { margin-top:16px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Lazarus</h1>
+  <span class="stats" id="stats">Enter the API key to connect.</span>
+  <input type="password" id="key" placeholder="X-API-Key" size="18" aria-label="API key">
+  <button class="ghost" id="connect">Connect</button>
+</header>
+<main>
+  <div class="stack">
+    <section>
+      <h2>Ask why a project failed</h2>
+      <form id="ask">
+        <input type="text" id="q" placeholder="e.g. Why did trajectory replay fail to improve GSM8K accuracy?">
+        <button id="go">Ask</button>
+      </form>
+      <div id="answer"></div>
+      <div class="meta" id="answerMeta"></div>
+      <div id="sources"></div>
+    </section>
+    <section>
+      <h2>Add a paper</h2>
+      <form id="upload" class="row">
+        <input type="file" id="file" accept=".pdf,.md,.txt">
+        <input type="text" id="url" placeholder="or a URL to a PDF" style="flex:1;min-width:160px">
+        <button>Upload</button>
+      </form>
+      <div class="meta" id="uploadMsg"></div>
+    </section>
+  </div>
+  <div class="stack">
+    <section>
+      <h2>Vector space <span id="mapNote" style="text-transform:none;letter-spacing:0"></span></h2>
+      <div id="map"></div>
+    </section>
+    <section>
+      <h2>Knowledge graph</h2>
+      <div class="tabs">
+        <button class="ghost" id="gAll">Most connected</button>
+        <button class="ghost" id="gQuery" disabled>Behind the last answer</button>
+      </div>
+      <div id="graph"></div>
+      <div class="meta">Solid edges: stated by the authors. Dashed: inferred by the model.</div>
+    </section>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const TYPE_COLOURS = {Model:"#4C78A8", Dataset:"#F58518", Metric:"#54A24B", Value:"#B279A2",
+  Method:"#72B7B2", Hardware:"#9D755D", Issue:"#E45756", Other:"#BAB0AC"};
+let key = "";
+try { key = localStorage.getItem("lazarus-key") || ""; } catch (e) {}
+$("key").value = key;
+let points = null, docs = {}, lastChunkIds = [];
+
+async function api(path, opts = {}) {
+  opts.headers = Object.assign({"X-API-Key": key}, opts.headers || {});
+  const resp = await fetch(path, opts);
+  if (!resp.ok) throw new Error(`${resp.status}: ${(await resp.text()).slice(0, 200)}`);
+  return resp.json();
+}
+
+async function connect() {
+  key = $("key").value.trim();
+  try { localStorage.setItem("lazarus-key", key); } catch (e) {}
+  try {
+    const s = (await api("/status")).index;
+    $("stats").textContent = `${s.documents} papers · ${s.chunks.toLocaleString()} chunks · ` +
+      `${s.entities.toLocaleString()} entities · ${s.relations.toLocaleString()} relations · ` +
+      `${s.embedding_model} (${s.embedding_dim}-d)`;
+    loadMap();
+    loadGraph();
+  } catch (e) { $("stats").innerHTML = `<span class="err">${e.message}</span>`; }
+}
+
+function docColour(docId) {
+  let h = 0;
+  for (const c of docId) h = (h * 31 + c.charCodeAt(0)) % 360;
+  return `hsl(${h},55%,55%)`;
+}
+
+async function loadMap() {
+  $("mapNote").textContent = " · fitting the 2-D projection (first time can take a minute)…";
+  const v = await api("/viz/vectors");
+  points = v.points; docs = v.documents;
+  $("mapNote").textContent = ` · ${points.length.toLocaleString()} chunks, ` +
+    `${v.dimensions}-d → 2-D by ${v.method.toUpperCase()}; colour = paper`;
+  drawMap(null, []);
+}
+
+function drawMap(queryPoint, hitIds) {
+  const byId = new Map(points.map((p) => [p.id, p]));
+  const traces = [{
+    type: "scattergl", mode: "markers", name: "chunks",
+    x: points.map((p) => p.x), y: points.map((p) => p.y),
+    text: points.map((p) => `${(docs[p.doc_id] || p.doc_id).slice(0, 80)}<br>${p.modality} · chunk ${p.id}`),
+    hoverinfo: "text",
+    marker: {size: 4, opacity: queryPoint ? 0.25 : 0.6, color: points.map((p) => docColour(p.doc_id))},
+  }];
+  if (queryPoint) {
+    const hits = hitIds.map((i) => byId.get(i)).filter(Boolean);
+    const lx = [], ly = [];
+    for (const h of hits) { lx.push(queryPoint.x, h.x, null); ly.push(queryPoint.y, h.y, null); }
+    traces.push({type: "scatter", mode: "lines", x: lx, y: ly, hoverinfo: "skip",
+      line: {color: "#b4232a", width: 1}, name: "retrieved"});
+    traces.push({type: "scatter", mode: "markers", name: "retrieved chunks",
+      x: hits.map((h) => h.x), y: hits.map((h) => h.y),
+      text: hits.map((h) => (docs[h.doc_id] || h.doc_id).slice(0, 80)), hoverinfo: "text",
+      marker: {size: 11, color: "rgba(0,0,0,0)", line: {color: "#1d1d1b", width: 1.5}}});
+    traces.push({type: "scatter", mode: "markers", name: "your query",
+      x: [queryPoint.x], y: [queryPoint.y],
+      text: [`query at (${queryPoint.x.toFixed(2)}, ${queryPoint.y.toFixed(2)})`], hoverinfo: "text",
+      marker: {size: 20, symbol: "star", color: "#b4232a", line: {color: "#fff", width: 1}}});
+  }
+  const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+  Plotly.react("map", traces, {
+    margin: {l: 10, r: 10, t: 10, b: 10}, showlegend: !!queryPoint,
+    legend: {orientation: "h", y: -0.02},
+    paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)",
+    font: {color: dark ? "#ecebe6" : "#1d1d1b"},
+    xaxis: {visible: false}, yaxis: {visible: false},
+  }, {responsive: true, displaylogo: false});
+}
+
+let network = null;
+async function loadGraph(chunkIds) {
+  const qs = chunkIds && chunkIds.length ? `?chunk_ids=${chunkIds.join(",")}&limit=80` : "?limit=60";
+  const g = await api(`/viz/graph${qs}`);
+  const nodes = new vis.DataSet(g.nodes.map((n) => ({
+    id: n.id, label: n.id.length > 30 ? n.id.slice(0, 29) + "…" : n.id,
+    title: `${n.id} (${n.type})`, color: TYPE_COLOURS[n.type] || "#BAB0AC",
+    value: 1 + n.degree, font: {size: 12},
+  })));
+  const edges = new vis.DataSet(g.edges.map((e, i) => ({
+    id: i, from: e.source, to: e.target, label: e.relation, arrows: "to",
+    dashes: !e.stated, font: {size: 9, strokeWidth: 0}, color: {opacity: 0.6},
+  })));
+  const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+  network = new vis.Network($("graph"), {nodes, edges}, {
+    nodes: {shape: "dot", scaling: {min: 6, max: 30}, font: {color: dark ? "#ecebe6" : "#1d1d1b"}},
+    edges: {smooth: {type: "continuous"}, font: {color: dark ? "#a3a29b" : "#555"}},
+    physics: {stabilization: {iterations: 250}, barnesHut: {springLength: 120}},
+  });
+}
+
+$("connect").onclick = connect;
+$("gAll").onclick = () => loadGraph();
+$("gQuery").onclick = () => loadGraph(lastChunkIds);
+
+$("ask").onsubmit = async (ev) => {
+  ev.preventDefault();
+  const q = $("q").value.trim();
+  if (q.length < 3) return;
+  $("go").disabled = true;
+  $("answer").textContent = "Searching the index…";
+  $("answerMeta").textContent = ""; $("sources").innerHTML = "";
+  try {
+    const r = await api("/query", {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({query: q, map: true})});
+    $("answer").innerHTML = r.answer.replace(/[&<>]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]))
+      .replace(/\[([0-9a-f]{8}:\d+)\]/g, '<span class="cite">[$1]</span>');
+    $("answerMeta").textContent = `confidence ${r.confidence} · retrieval ${r.retrieval_seconds}s · ${r.model}`;
+    $("sources").innerHTML = r.sources.map((s) => `<div class="src ${s.cited ? "used" : ""}">
+      <b>${s.citation}</b> ${s.modality} · ${s.methods.join("+")}<br>${s.snippet.slice(0, 220)
+      .replace(/[&<>]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]))}…</div>`).join("");
+    lastChunkIds = r.chunk_ids;
+    $("gQuery").disabled = false;
+    if (points && r.map_point) drawMap(r.map_point, r.chunk_ids);
+    loadGraph(r.chunk_ids);
+  } catch (e) {
+    $("answer").innerHTML = `<span class="err">${e.message}</span>`;
+  } finally { $("go").disabled = false; }
+};
+
+$("upload").onsubmit = async (ev) => {
+  ev.preventDefault();
+  const form = new FormData();
+  if ($("file").files[0]) form.append("file", $("file").files[0]);
+  else if ($("url").value.trim()) form.append("url", $("url").value.trim());
+  else return;
+  try {
+    const r = await api("/upload", {method: "POST", body: form});
+    $("uploadMsg").textContent = `Job ${r.job_id} queued. Checking…`;
+    const poll = setInterval(async () => {
+      const s = await api(`/status?job_id=${r.job_id}`);
+      $("uploadMsg").textContent = `Job ${r.job_id}: ${s.job.status}${s.job.error ? " — " + s.job.error : ""}`;
+      if (["done", "failed"].includes(s.job.status)) clearInterval(poll);
+    }, 4000);
+  } catch (e) { $("uploadMsg").innerHTML = `<span class="err">${e.message}</span>`; }
+};
+
+if (key) connect();
+</script>
+</body>
+</html>
