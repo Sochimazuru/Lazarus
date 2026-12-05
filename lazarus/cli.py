@@ -160,11 +160,11 @@ def _index_files(indexer, files: list[Path], work_dir: Path) -> None:
 
 def cmd_extract(settings: Settings, args: argparse.Namespace) -> None:
     """Graph extraction for chunks indexed without it, via OpenRouter or a vLLM pod."""
-    from lazarus.embedding import Embedder
     from lazarus.indexer import extract_pending
     from lazarus.llm import OpenAICompatClient
+    from lazarus.storage import Store
 
-    store = _store(settings, Embedder(settings.embedding_model))
+    store = Store.existing(settings.database_url)  # no embedding model needed here
     pending = len(store.pending_graph_chunks(limit=args.limit))
     print(f"{pending} chunks waiting for graph extraction")
     if not pending:

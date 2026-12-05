@@ -51,3 +51,9 @@ def test_jobs_and_cache(dsn):
     assert store.cache_get("k") is None
     store.cache_set("k", {"a": 1})
     assert store.cache_get("k") == {"a": 1}
+
+
+def test_existing_index_opens_with_its_pinned_model(dsn, embedder):
+    Store(dsn, embedder.model_name, embedder.dim)
+    store = Store.existing(dsn)
+    assert (store.embedding_model, store.dim) == (embedder.model_name, embedder.dim)

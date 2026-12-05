@@ -111,6 +111,15 @@ class Store:
         self.embedding_model = embedding_model
         self.dim = dim
 
+    @classmethod
+    def existing(cls, dsn: str) -> Store:
+        """Open an index with its pinned embedding model, without loading that model."""
+        with psycopg.connect(dsn) as conn:
+            meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        if not meta:
+            raise EmbeddingMismatchError("the index is empty; run `lazarus index` first")
+        return cls(dsn, meta["embedding_model"], int(meta["embedding_dim"]))
+
     def close(self) -> None:
         self.conn.close()
 
