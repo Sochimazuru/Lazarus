@@ -110,3 +110,35 @@ def test_parse_pdf_local_reports_mineru_error(tmp_path, monkeypatch):
     monkeypatch.setattr(ingestion.subprocess, "run", failing_run)
     with pytest.raises(RuntimeError, match="No module named 'six'"):
         ingestion.parse_pdf_local(pdf, tmp_path / "out")
+
+
+def test_remote_parse_is_cached_for_later_runs(tmp_path, monkeypatch):
+    pdf = tmp_path / "paper.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    payload = {"results": {"paper": {"content_list": FIXTURE.read_text(), "images": {}}}}
+
+    def fake_post(url, **kwargs):
+        return httpx.Response(200, json=payload, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(ingestion.httpx, "post", fake_post)
+    assert ingestion.parse_cached(pdf, tmp_path / "out") is None
+    parsed = ingestion.parse_pdf_remote(pdf, "http://pod:8000", tmp_path / "out")
+    cached = ingestion.parse_cached(pdf, tmp_path / "out")
+    assert cached is not None and cached.blocks == parsed.blocks
+
+
+def test_batch_remote_parse_reports_failures_and_continues(tmp_path, monkeypatch):
+    good, bad = tmp_path / "good.pdf", tmp_path / "bad.pdf"
+    for p in (good, bad):
+        p.write_bytes(b"%PDF-1.4 " + p.name.encode())
+    payload = {"results": {"good": {"content_list": FIXTURE.read_text(), "images": {}}}}
+
+    def fake_post(url, files, **kwargs):
+        if files["files"][0] == "bad.pdf":
+            return httpx.Response(500, request=httpx.Request("POST", url))
+        return httpx.Response(200, json=payload, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(ingestion.httpx, "post", fake_post)
+    failures = ingestion.parse_pdfs_remote([good, bad], "http://pod:8000", tmp_path / "out")
+    assert list(failures) == [bad] and "500" in failures[bad]
+    assert ingestion.parse_cached(good, tmp_path / "out") is not None

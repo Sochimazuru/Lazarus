@@ -122,3 +122,9 @@ def test_cleanup_removes_only_lazarus_pods(fake, client):
 def test_pod_pins_the_mineru_version_the_client_speaks():
     # Newer MinerU releases replaced /file_parse with an async /v1/tasks API.
     assert '"mineru[core]==3.4.5"' in runpod.pod_spec("lazarus-x", 45)["dockerArgs"]
+
+
+def test_pod_serves_its_logs_and_installs_opencv_deps():
+    spec = runpod.pod_spec("lazarus-x", 45)
+    assert spec["ports"] == "8000/http,8001/http"
+    assert "libgl1" in spec["dockerArgs"] and "/logs/setup.log" in spec["dockerArgs"]

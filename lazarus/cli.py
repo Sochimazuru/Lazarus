@@ -1,4 +1,4 @@
-"""Command line: ``lazarus balance | index | query | pods | serve``."""
+"""Command line: ``lazarus balance | fetch | index | query | pods | serve``."""
 
 from __future__ import annotations
 
@@ -6,9 +6,10 @@ import argparse
 import dataclasses
 import json
 import sys
-from contextlib import nullcontext
+from datetime import date, timedelta
 from pathlib import Path
 
+from lazarus import ingestion
 from lazarus.config import Settings
 from lazarus.ingestion import TEXT_SUFFIXES
 from lazarus.llm import Budget, OpenRouterClient
@@ -67,6 +68,18 @@ def cmd_balance(settings: Settings, args: argparse.Namespace) -> None:
     print(json.dumps(report, indent=2))
 
 
+def cmd_fetch(settings: Settings, args: argparse.Namespace) -> None:
+    from lazarus import sources
+
+    until = date.fromisoformat(args.until) if args.until else date.today()
+    since = date.fromisoformat(args.since) if args.since else until - timedelta(days=91)
+    papers = sources.search(since, until, max_candidates=args.candidates)
+    chosen = [p for p in papers if p.score >= args.min_score][: args.limit]
+    print(f"{len(papers)} candidates {since}..{until}, downloading {len(chosen)}")
+    paths = sources.download(chosen, Path(args.out))
+    print(f"{len(paths)} PDFs in {args.out}")
+
+
 def cmd_index(settings: Settings, args: argparse.Namespace) -> None:
     from lazarus.embedding import Embedder
     from lazarus.indexer import Indexer
@@ -74,19 +87,37 @@ def cmd_index(settings: Settings, args: argparse.Namespace) -> None:
     files = collect(args.paths)
     if not files:
         sys.exit("nothing to index")
-    needs_gpu = args.gpu and any(f.suffix.lower() == ".pdf" for f in files)
-    if needs_gpu and not settings.runpod_key:
-        sys.exit("--gpu needs RUNPOD_KEY")
+    work_dir = Path(settings.data_dir) / "parsed"
+    if args.gpu:
+        # Parse every new PDF in one pod session, drop the pod, then index on this machine,
+        # so the GPU is not billed while embedding and graph extraction run.
+        pending = [
+            f
+            for f in files
+            if f.suffix.lower() == ".pdf" and ingestion.parse_cached(f, work_dir) is None
+        ]
+        if pending:
+            if not settings.runpod_key:
+                sys.exit("--gpu needs RUNPOD_KEY")
+            with mineru_pod(RunPodClient(settings.runpod_key), settings) as url:
+                failures = ingestion.parse_pdfs_remote(
+                    pending, url, work_dir, settings.mineru_backend
+                )
+            print(f"parsed {len(pending) - len(failures)}/{len(pending)} PDFs on the GPU pod")
+            for path, error in failures.items():
+                print(f"  parse failed: {path.name}: {error}")
+
     embedder = Embedder(settings.embedding_model)
     store = _store(settings, embedder)
     llm = None if args.no_llm else _llm(settings)
-    pod = mineru_pod(RunPodClient(settings.runpod_key), settings) if needs_gpu else nullcontext()
-    with pod as url:
-        run_settings = dataclasses.replace(settings, mineru_api_url=url) if url else settings
-        indexer = Indexer(run_settings, store, embedder, llm)
-        for f in files:
-            report = indexer.index(f, Path(settings.data_dir) / "parsed")
-            print(json.dumps(dataclasses.asdict(report)))
+    indexer = Indexer(settings, store, embedder, llm)
+    for f in files:
+        try:
+            report = indexer.index(f, work_dir)
+        except Exception as exc:  # one bad file must not stop a large batch
+            print(json.dumps({"file": str(f), "error": f"{type(exc).__name__}: {exc}"}))
+            continue
+        print(json.dumps(dataclasses.asdict(report)))
     if llm:
         print(f"OpenRouter spend this run: ${llm.budget.spent_usd:.4f}")
 
@@ -128,6 +159,13 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="lazarus")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("balance", help="OpenRouter credit, RunPod balance and running pods")
+    p = sub.add_parser("fetch", help="download recent arXiv papers that report failures")
+    p.add_argument("--since", help="YYYY-MM-DD (default: 91 days before --until)")
+    p.add_argument("--until", help="YYYY-MM-DD (default: today)")
+    p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--min-score", type=int, default=1)
+    p.add_argument("--candidates", type=int, default=1000)
+    p.add_argument("--out", default="data/papers")
     p = sub.add_parser("index", help="index PDFs, Markdown or text files and folders")
     p.add_argument("paths", nargs="+")
     p.add_argument("--gpu", action="store_true", help="parse PDFs on a temporary RunPod pod")
@@ -145,6 +183,7 @@ def main(argv: list[str] | None = None) -> None:
     configure_logging()
     commands = {
         "balance": cmd_balance,
+        "fetch": cmd_fetch,
         "index": cmd_index,
         "query": cmd_query,
         "pods": cmd_pods,

@@ -103,6 +103,9 @@ class Indexer:
             return ingestion.parse_text(path)
         if suffix != ".pdf":
             raise ValueError(f"unsupported file type {suffix!r}")
+        cached = ingestion.parse_cached(path, work_dir)
+        if cached is not None:
+            return cached
         if self.settings.mineru_api_url:
             return ingestion.parse_pdf_remote(
                 path, self.settings.mineru_api_url, work_dir, self.settings.mineru_backend

@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import subprocess
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -115,6 +116,25 @@ def _title(blocks: list[Block], fallback: str) -> str:
     return fallback
 
 
+def _from_content_list(path: Path, content_list: Path) -> ParsedDocument:
+    items = json.loads(content_list.read_text(encoding="utf-8"))
+    blocks = blocks_from_content_list(items, content_list.parent)
+    return ParsedDocument(doc_id_for(path), str(path), _title(blocks, path.stem), blocks)
+
+
+def parse_cached(path: Path, out_dir: Path) -> ParsedDocument | None:
+    """A previous MinerU result for ``path`` under ``out_dir``, if there is one.
+
+    Parsing is the slow step, so PDFs are parsed once (for example in one GPU pod
+    session) and every later index run reads the saved content_list.
+    """
+    stem_dir = out_dir / path.stem
+    if not stem_dir.is_dir():
+        return None
+    matches = sorted(stem_dir.rglob(f"{path.stem}_content_list.json"))
+    return _from_content_list(path, matches[0]) if matches else None
+
+
 def parse_pdf_local(path: Path, out_dir: Path, backend: str = "pipeline") -> ParsedDocument:
     """Run the local ``mineru`` CLI and load its content_list output."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -127,16 +147,16 @@ def parse_pdf_local(path: Path, out_dir: Path, backend: str = "pipeline") -> Par
     matches = sorted(out_dir.rglob(f"{path.stem}_content_list.json"))
     if not matches:
         raise RuntimeError(f"MinerU produced no content_list for {path}")
-    content_list = matches[0]
-    items = json.loads(content_list.read_text(encoding="utf-8"))
-    blocks = blocks_from_content_list(items, content_list.parent)
-    return ParsedDocument(doc_id_for(path), str(path), _title(blocks, path.stem), blocks)
+    return _from_content_list(path, matches[0])
 
 
 def parse_pdf_remote(
     path: Path, api_url: str, out_dir: Path, backend: str = "pipeline", timeout: float = 1800
 ) -> ParsedDocument:
-    """Send a PDF to a ``mineru-api`` server (``POST /file_parse``) and save its images."""
+    """Send a PDF to a ``mineru-api`` server (``POST /file_parse``); save its output.
+
+    The content_list and images land in ``out_dir/<stem>/``, where ``parse_cached`` finds them.
+    """
     with path.open("rb") as fh:
         resp = httpx.post(
             f"{api_url.rstrip('/')}/file_parse",
@@ -155,13 +175,36 @@ def parse_pdf_remote(
     items = result["content_list"]
     if isinstance(items, str):
         items = json.loads(items)
-    image_dir = out_dir / path.stem
-    (image_dir / "images").mkdir(parents=True, exist_ok=True)
+    doc_dir = out_dir / path.stem
+    (doc_dir / "images").mkdir(parents=True, exist_ok=True)
     for name, data_uri in (result.get("images") or {}).items():
         payload = data_uri.split(",", 1)[-1]
-        (image_dir / "images" / name).write_bytes(base64.b64decode(payload))
-    blocks = blocks_from_content_list(items, image_dir)
-    return ParsedDocument(doc_id_for(path), str(path), _title(blocks, path.stem), blocks)
+        (doc_dir / "images" / name).write_bytes(base64.b64decode(payload))
+    content_list = doc_dir / f"{path.stem}_content_list.json"
+    content_list.write_text(json.dumps(items), encoding="utf-8")
+    return _from_content_list(path, content_list)
+
+
+def parse_pdfs_remote(
+    paths: list[Path], api_url: str, out_dir: Path, backend: str = "pipeline", workers: int = 3
+) -> dict[Path, str]:
+    """Parse many PDFs on one ``mineru-api`` server, a few at a time.
+
+    Returns the failures (path -> error); one bad PDF does not stop the batch.
+    ``workers`` matches mineru-api's default ``max_concurrent_requests`` of 3.
+    """
+    failures: dict[Path, str] = {}
+    with ThreadPoolExecutor(workers) as pool:
+        futures = {pool.submit(parse_pdf_remote, p, api_url, out_dir, backend): p for p in paths}
+        for done, future in enumerate(as_completed(futures), 1):
+            path = futures[future]
+            try:
+                doc = future.result()
+                log.info("parsed %d/%d %s: %d blocks", done, len(paths), path.name, len(doc.blocks))
+            except Exception as exc:  # reported per file; the batch continues
+                failures[path] = f"{type(exc).__name__}: {exc}"
+                log.warning("parse failed %d/%d %s: %s", done, len(paths), path.name, exc)
+    return failures
 
 
 def parse_text(path: Path) -> ParsedDocument:

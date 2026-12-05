@@ -39,6 +39,7 @@ GPU_TYPES = [
 ]
 IMAGE = "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04"
 PORT = 8000
+LOG_PORT = 8001  # the pod serves its setup and MinerU logs here, for debugging
 
 DEPLOY = """mutation Deploy($input: PodFindAndDeployOnDemandInput!) {
   podFindAndDeployOnDemand(input: $input) { id name costPerHr desiredStatus }
@@ -107,10 +108,14 @@ class RunPodClient:
 
 def pod_spec(name: str, max_minutes: float) -> dict:
     # The dead-man switch uses the pod-scoped key RunPod injects as RUNPOD_API_KEY.
+    # libgl1/libglib2.0 are needed by OpenCV, which MinerU imports.
     script = (
+        f"mkdir -p /logs; (python -m http.server {LOG_PORT} -d /logs >/dev/null 2>&1 &); "
         f"(sleep {int(max_minutes * 60)}; runpodctl remove pod $RUNPOD_POD_ID) & "
-        'pip install -q "mineru[core]==3.4.5" six && '
-        f"MINERU_MODEL_SOURCE=huggingface mineru-api --host 0.0.0.0 --port {PORT}"
+        "{ apt-get update -qq && apt-get install -y -qq libgl1 libglib2.0-0; "
+        'pip install "mineru[core]==3.4.5" six; } > /logs/setup.log 2>&1; '
+        f"MINERU_MODEL_SOURCE=huggingface mineru-api --host 0.0.0.0 --port {PORT} "
+        "> /logs/mineru.log 2>&1"
     )
     return {
         "name": name,
@@ -119,10 +124,23 @@ def pod_spec(name: str, max_minutes: float) -> dict:
         "gpuCount": 1,
         "containerDiskInGb": 40,
         "volumeInGb": 0,
-        "ports": f"{PORT}/http",
+        "ports": f"{PORT}/http,{LOG_PORT}/http",
         "startSsh": False,
         "dockerArgs": f"bash -lc '{script}'",
     }
+
+
+def pod_logs(http: httpx.Client, pod_id: str, tail: int = 2000) -> str:
+    """Last lines of the pod's setup and MinerU logs (empty if the pod cannot be reached)."""
+    out = []
+    for name in ("setup.log", "mineru.log"):
+        try:
+            resp = http.get(f"https://{pod_id}-{LOG_PORT}.proxy.runpod.net/{name}", timeout=10)
+            if resp.status_code == 200:
+                out.append(f"--- {name} ---\n{resp.text[-tail:]}")
+        except httpx.HTTPError:
+            pass
+    return "\n".join(out)
 
 
 def teardown(client: RunPodClient, pod_id: str, attempts: int = 5) -> None:
@@ -182,7 +200,8 @@ def mineru_pod(
             except (httpx.HTTPError, ValueError):
                 pass
             if time.monotonic() > deadline:
-                raise PodGuardError("MinerU pod did not become ready in time")
+                logs = pod_logs(client.http, pod_id)
+                raise PodGuardError(f"MinerU pod did not become ready in time\n{logs}")
             time.sleep(poll_s)
         log.info("MinerU API ready at %s after %.0fs", url, time.monotonic() - started)
         yield url
