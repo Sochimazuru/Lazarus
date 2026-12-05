@@ -1,3 +1,134 @@
 # Lazarus
 
-Multimodal RAG for explaining why machine-learning projects missed their targets.
+Lazarus is a multimodal retrieval-augmented generation (RAG) system that explains **why
+machine-learning projects missed their targets**. It reads papers, reports and notes (text,
+figures, tables and equations), builds a knowledge graph and a vector index in PostgreSQL,
+and answers questions with evidence and `[DocID:Page]` citations.
+
+```mermaid
+flowchart LR
+    A[PDF / Markdown / URL] --> B[MinerU parse<br/>local or RunPod GPU]
+    B --> C[Figure captions<br/>VLM via OpenRouter]
+    C --> D[Semantic chunking]
+    D --> E[Embeddings<br/>Qwen3-Embedding-0.6B, local]
+    D --> F[Entity + relation extraction<br/>LLM, cached]
+    E --> G[(PostgreSQL<br/>pgvector + full text + graph)]
+    F --> G
+    Q[Question] --> R[Hybrid retrieval<br/>vector + keyword + graph, RRF]
+    G --> R
+    R --> S[Grounded answer<br/>citations checked]
+    S --> T[Style pass] --> U[Answer + sources + confidence]
+```
+
+## How it works
+
+| Stage | Module | Notes |
+|---|---|---|
+| Parse | `ingestion.py` | MinerU `content_list` from the `mineru` CLI or a `mineru-api` server; Markdown/text split into paragraphs |
+| Figures | `ingestion.caption_figures` | VLM description of each extracted figure, capped per document |
+| Chunk | `indexer.chunk_blocks` | Neighbouring paragraphs merge while their embeddings stay similar; headings start new chunks |
+| Embed | `embedding.py` | One open model for chunking, indexing and queries; the database pins the model name and dimension |
+| Graph | `extraction.py` | Typed entities and relations, each flagged *stated* by the authors or *inferred* |
+| Store | `storage.py` | PostgreSQL: pgvector (HNSW, cosine), generated `tsvector`, entity and relation tables, jobs, LLM cache |
+| Retrieve | `retrieval.py` | Weighted reciprocal rank fusion: vector 0.50, keyword 0.35, graph 0.15 |
+| Answer | `answer.py` | Evidence-only prompt; citations not in the retrieved evidence are removed; heuristic confidence |
+| Style | `humanize.py` | Rule-based British-English pass; numbers and citations are never changed |
+
+## Cost guardrails
+
+Every paid call is checked **before** it is sent:
+
+| Service | Guard | Default (env var) |
+|---|---|---|
+| OpenRouter | Per-process spend cap, worst-case estimate from list price | $0.50 (`LAZARUS_MAX_SPEND_USD`) |
+| OpenRouter | Refuse when account credit falls below a floor | $0.50 (`LAZARUS_MIN_CREDIT_USD`) |
+| OpenRouter | Extraction results cached in Postgres; re-indexing is free | always on |
+| RunPod | Refuse to start unless balance covers the worst case plus a reserve | $1.00 reserve (`LAZARUS_RUNPOD_MIN_BALANCE_USD`) |
+| RunPod | Price cap; an over-cap pod is deleted at once | $0.40/hr (`LAZARUS_RUNPOD_MAX_USD_PER_HR`) |
+| RunPod | Time cap with an in-pod dead-man switch | 45 min (`LAZARUS_RUNPOD_MAX_MINUTES`) |
+| RunPod | Pod always terminated and checked gone after use; `lazarus pods --cleanup` sweeps leftovers | always on |
+
+When the OpenRouter budget runs out during indexing, graph extraction stops but chunks stay
+searchable. Over-budget queries return HTTP 402. Check balances any time with `lazarus balance`.
+
+## Setup
+
+Requires Python 3.10+ and PostgreSQL with pgvector.
+
+```bash
+cp .env.example .env            # add OPENROUTER_KEY, RUNPOD_KEY, LAZARUS_API_KEY
+docker compose up -d db         # PostgreSQL 17 + pgvector on localhost:5432
+uv venv && uv pip install -e ".[embed,dev]"
+lazarus balance                 # OpenRouter credit, RunPod balance, running pods
+```
+
+Install `.[parse]` to run MinerU locally. Without it, use `--gpu` to parse on a temporary RunPod pod.
+
+## Command line
+
+```bash
+lazarus index paper.md notes/                 # files or folders, e.g. an Obsidian vault
+lazarus index --gpu papers/*.pdf              # MinerU on a RunPod GPU; pod dropped afterwards
+lazarus index --no-llm papers/                # vectors and keyword search only, no spend
+lazarus query "Why did SparseNet miss its ImageNet target?"
+lazarus pods --cleanup                        # terminate any leftover lazarus- pods
+lazarus serve --port 8000                     # REST API
+```
+
+## REST API
+
+Every request needs `X-API-Key: $LAZARUS_API_KEY`. OpenAPI docs are served at `/docs`.
+
+```bash
+# Upload a file or a URL; indexing runs in the background
+curl -H "X-API-Key: $KEY" -F file=@paper.pdf localhost:8000/upload
+curl -H "X-API-Key: $KEY" -F url=https://arxiv.org/pdf/2511.01234 localhost:8000/upload
+# -> {"job_id": "3f2a9c1b7e44", "status": "pending"}
+
+curl -H "X-API-Key: $KEY" "localhost:8000/status?job_id=3f2a9c1b7e44"
+
+curl -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+     -d '{"query": "Why did SparseNet miss its target?"}' localhost:8000/query
+# -> {"answer": "... [9c1e04ab:3]", "confidence": 0.8, "sources": [...], ...}
+
+curl -H "X-API-Key: $KEY" "localhost:8000/explore?topic=SparseNet"   # entities, edges, passages
+curl -H "X-API-Key: $KEY" localhost:8000/metrics                     # per-route latency
+```
+
+## Docker
+
+```bash
+docker compose up --build       # app on 127.0.0.1:8000, Postgres with a persistent volume
+```
+
+The app reads `.env`. Build with `--build-arg WITH_MINERU=true` to parse PDFs inside the
+container.
+
+## RAG-Anything script
+
+`process_document.py` is RAG-Anything's example pipeline, adapted to write into
+`/data/rag_storage` (shared with a LightRAG WebUI container) and to default to
+`gpt-5.4-nano`. Install it with `uv pip install -e ".[raganything]"` and run
+`python process_document.py paper.pdf --api-key ... --base-url ...`. See
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Development
+
+```bash
+pytest -q                       # embedded Postgres via pgserver; no network or API spend
+ruff check . && ruff format --check .
+```
+
+Tests use fakes for OpenRouter, RunPod and MinerU, so they never spend credit. CI runs the
+same checks against a `pgvector/pgvector` service container.
+
+## Inspiration
+
+The dual vector and knowledge-graph design follows ideas from
+[LightRAG](https://github.com/HKUDS/LightRAG), and the multimodal handling follows
+[RAG-Anything](https://github.com/HKUDS/RAG-Anything) (both MIT). Lazarus's own code is a
+separate implementation. Parsing uses [MinerU](https://github.com/opendatalab/MinerU).
+
+## Licence
+
+[MIT](LICENSE)
