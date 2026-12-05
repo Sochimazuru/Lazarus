@@ -64,7 +64,8 @@ class PodRecipe:
     ready: Callable[[httpx.Response], bool]
 
 
-# uv resolves these sets in seconds where pip backtracks for 10+ minutes. torch is pinned to
+# uv resolves these sets in seconds where pip backtracks for 10+ minutes. vLLM 0.11 does not
+# cap transformers, so it is pinned below 5. torch is pinned to
 # CUDA 12 builds: PyPI's default wheels target CUDA 13, which needs a newer driver than many
 # community hosts have. libgl1/libglib2.0 are needed by OpenCV, which MinerU imports.
 UV = "pip install -q uv && uv pip install --system --break-system-packages"
@@ -84,15 +85,15 @@ VLLM = PodRecipe(
     label="vLLM",
     setup=(
         "nvidia-smi; "
-        f"{UV} vllm==0.11.0 torch==2.8.0 "
+        f"{UV} vllm==0.11.0 torch==2.8.0 transformers==4.57.6 "
         "--extra-index-url https://download.pytorch.org/whl/cu128 "
         "--index-strategy unsafe-best-match"
     ),
     # The embedder starts first; the LLM then takes most of the memory still free.
     serve=(
         f"(vllm serve {EMBED_MODEL} --runner pooling --host 0.0.0.0 --port {EMBED_PORT} "
-        "--max-model-len 2048 --gpu-memory-utilization 0.15 &) ; "
-        f"until curl -sf localhost:{EMBED_PORT}/health; do sleep 5; done; "
+        "--max-model-len 2048 --gpu-memory-utilization 0.15 --enforce-eager &) ; "
+        f"for i in $(seq 180); do curl -sf localhost:{EMBED_PORT}/health && break; sleep 5; done; "
         f"vllm serve {LLM_MODEL} --host 0.0.0.0 --port {PORT} --max-model-len 8192 "
         "--gpu-memory-utilization 0.70 --max-num-seqs 64"
     ),
@@ -175,8 +176,8 @@ def pod_spec(name: str, max_minutes: float, recipe: PodRecipe = MINERU) -> dict:
         f"(python -m http.server {LOG_PORT} -d /logs >/dev/null 2>&1 &); "
         f"(sleep {int(max_minutes * 60)}; runpodctl remove pod $RUNPOD_POD_ID) & "
         f"{{ {recipe.setup}; }} >> /logs/setup.log 2>&1; "
-        'echo "setup exit $?" >> /logs/setup.log; '
-        f"{recipe.serve} >> /logs/service.log 2>&1"
+        'echo "setup exit $? at $(date -u +%T)" >> /logs/setup.log; '
+        f"{{ {recipe.serve}; }} >> /logs/service.log 2>&1"
     )
     return {
         "name": name,
@@ -301,7 +302,12 @@ def mineru_pod(client: RunPodClient, settings: Settings, **kwargs):
 
 
 def llm_pod(client: RunPodClient, settings: Settings, **kwargs):
-    """A vLLM OpenAI-compatible server for ``LLM_MODEL``; yields its base URL."""
+    """vLLM servers for ``LLM_MODEL`` and ``EMBED_MODEL``; yields the LLM's base URL.
+
+    Installing vLLM and downloading ~9 GB of weights takes longer than MinerU, so the
+    readiness wait is longer; the pod's time cap still applies.
+    """
+    kwargs.setdefault("ready_timeout_s", 1800)
     return gpu_pod(client, settings, VLLM, **kwargs)
 
 

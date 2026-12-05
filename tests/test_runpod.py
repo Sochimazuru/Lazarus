@@ -140,6 +140,9 @@ def test_vllm_pod_serves_the_extraction_model_with_a_cuda12_torch():
     args = runpod.pod_spec("lazarus-x", 45, runpod.VLLM)["dockerArgs"]
     assert f"vllm serve {runpod.LLM_MODEL}" in args and "whl/cu128" in args
     assert f"vllm serve {runpod.EMBED_MODEL} --runner pooling" in args
+    assert "transformers==4.57.6" in args  # vLLM 0.11 breaks on transformers 5
+    # Both servers' output goes to the served log, not just the last command's.
+    assert args.rstrip("'").endswith("; } >> /logs/service.log 2>&1")
     assert args.index(runpod.EMBED_MODEL) < args.index(runpod.LLM_MODEL)  # embedder first
     url = "https://abc-8000.proxy.runpod.net"
     assert runpod.port_url(url, runpod.EMBED_PORT) == "https://abc-8002.proxy.runpod.net"
