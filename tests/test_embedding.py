@@ -9,7 +9,7 @@ class RecordingModel:
     def __init__(self):
         self.calls = []
 
-    def get_sentence_embedding_dimension(self):
+    def get_embedding_dimension(self):
         return 4
 
     def encode(self, sentences, **kwargs):

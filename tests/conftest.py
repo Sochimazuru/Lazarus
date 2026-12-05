@@ -92,7 +92,7 @@ class HashingModel:
 
     prompts: dict = {}
 
-    def get_sentence_embedding_dimension(self):
+    def get_embedding_dimension(self):
         return 64
 
     def encode(self, sentences, **kwargs):

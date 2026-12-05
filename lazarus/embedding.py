@@ -21,7 +21,7 @@ class SentenceModel(Protocol):
 
     def encode(self, sentences: list[str], **kwargs) -> np.ndarray: ...
 
-    def get_sentence_embedding_dimension(self) -> int: ...
+    def get_embedding_dimension(self) -> int: ...
 
 
 class Embedder:
@@ -29,11 +29,12 @@ class Embedder:
         if model is None:
             from sentence_transformers import SentenceTransformer
 
-            model = SentenceTransformer(model_name, device="cpu")
+            # float32: bfloat16 weights are much slower on most CPUs
+            model = SentenceTransformer(model_name, device="cpu", model_kwargs={"dtype": "float32"})
         self.model_name = model_name
         self.model = model
         self.batch_size = batch_size
-        self.dim = int(model.get_sentence_embedding_dimension())
+        self.dim = int(model.get_embedding_dimension())
         log.info("embedding model=%s dim=%d", model_name, self.dim)
 
     def _encode(self, texts: list[str], prompt_name: str | None) -> np.ndarray:
