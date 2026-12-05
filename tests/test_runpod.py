@@ -169,3 +169,25 @@ def test_stale_failure_from_an_earlier_container_start_is_ignored(fake, client, 
         assert url.endswith(".proxy.runpod.net")
     logs = runpod.pod_logs(client.http, "pod1")
     assert "first of 2 starts" in logs
+
+
+def test_secure_cloud_is_tried_when_community_is_full(fake, client, pod_settings):
+    seen = []
+    handler = fake.handler
+
+    def community_full(request):
+        if request.method != "POST":
+            return handler(request)
+        body = json.loads(request.content)
+        spec = (body.get("variables") or {}).get("input")
+        if spec and "podFindAndDeployOnDemand" in body["query"]:
+            seen.append((spec["cloudType"], spec["gpuTypeId"]))
+            if spec["cloudType"] == "COMMUNITY":
+                return httpx.Response(200, json={"errors": [{"message": "no instances"}]})
+        return handler(request)
+
+    client.http = httpx.Client(transport=httpx.MockTransport(community_full))
+    with mineru_pod(client, pod_settings):
+        pass
+    assert len(seen) == len(runpod.GPU_TYPES) + 1
+    assert seen[-1] == ("SECURE", runpod.GPU_TYPES[0]) and fake.pods == {}

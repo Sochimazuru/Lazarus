@@ -29,14 +29,20 @@ log = logging.getLogger(__name__)
 
 GRAPHQL = "https://api.runpod.io/graphql"
 POD_PREFIX = "lazarus-"
-# Cheapest 16 GB+ cards (Dec 2026 community prices $0.16-0.22/hr), tried in this order.
+# 16 GB+ cards, cheapest first (Dec 2026 community prices $0.16-0.39/hr). Community cloud
+# is tried before Secure cloud; any pod priced over the cap is deleted at once anyway.
 GPU_TYPES = [
     "NVIDIA RTX A5000",
     "NVIDIA RTX A4000",
     "NVIDIA RTX A4500",
     "NVIDIA RTX 4000 Ada Generation",
     "NVIDIA GeForce RTX 3090",
+    "NVIDIA RTX 2000 Ada Generation",
+    "NVIDIA L4",
+    "NVIDIA RTX A6000",
+    "NVIDIA GeForce RTX 4090",
 ]
+CLOUD_TYPES = ["COMMUNITY", "SECURE"]
 IMAGE = "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04"
 PORT = 8000
 LOG_PORT = 8001  # the pod serves its setup and service logs here, for debugging
@@ -144,16 +150,19 @@ class RunPodClient:
         return self._gql(PODS)["myself"]["pods"] or []
 
     def create_pod(self, spec: dict) -> dict:
-        """Deploy on the first GPU type in ``GPU_TYPES`` that has capacity."""
+        """Deploy on the first GPU type (and cloud) in the lists that has capacity."""
         errors = []
-        for gpu in GPU_TYPES:
-            try:
-                pod = self._gql(DEPLOY, {"input": {**spec, "gpuTypeId": gpu}})
-            except RuntimeError as exc:
-                errors.append(f"{gpu}: {exc}")
-                continue
-            if pod["podFindAndDeployOnDemand"]:
-                return pod["podFindAndDeployOnDemand"]
+        for cloud in CLOUD_TYPES:
+            for gpu in GPU_TYPES:
+                try:
+                    pod = self._gql(
+                        DEPLOY, {"input": {**spec, "gpuTypeId": gpu, "cloudType": cloud}}
+                    )
+                except RuntimeError as exc:
+                    errors.append(f"{cloud} {gpu}: {str(exc)[:80]}")
+                    continue
+                if pod["podFindAndDeployOnDemand"]:
+                    return pod["podFindAndDeployOnDemand"]
         raise NoCapacityError("no GPU capacity: " + " | ".join(errors))
 
     def delete_pod(self, pod_id: str) -> None:

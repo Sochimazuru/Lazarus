@@ -20,6 +20,7 @@ from lazarus.runpod import (
     EMBED_MODEL,
     EMBED_PORT,
     LLM_MODEL,
+    NoCapacityError,
     RunPodClient,
     cleanup_pods,
     llm_pod,
@@ -33,6 +34,7 @@ POD_MAX_TOKENS = 2000
 # Parallel extraction calls on a pod. More makes each reply slower, and RunPod's proxy
 # cuts any request after ~100 s (HTTP 524).
 POD_WORKERS = 32
+CAPACITY_WAIT_S = 120  # pause before retrying when RunPod has no free GPUs
 SKIP_DIRS = {".obsidian", ".git", ".trash", "node_modules"}
 
 
@@ -153,20 +155,26 @@ def _index_on_pods(settings, args, files, work_dir, llm) -> None:
             break
         print(f"vLLM round {round_no}: {len(todo)} files to index, {pending} chunks to extract")
         deadline = _pod_deadline(settings)
-        with llm_pod(client, settings) as url:
-            embedder = Embedder(EMBED_MODEL, RemoteModel(port_url(url, EMBED_PORT), EMBED_MODEL))
-            indexer = Indexer(settings, store, embedder, llm, extract=False)
-            _index_files(indexer, todo, work_dir, deadline)
-            if extract and time.monotonic() < deadline:
-                report = extract_pending(
-                    store,
-                    OpenAICompatClient(url),
-                    LLM_MODEL,
-                    workers=POD_WORKERS,
-                    deadline=deadline,
-                    max_tokens=POD_MAX_TOKENS,
+        try:
+            with llm_pod(client, settings) as url:
+                embedder = Embedder(
+                    EMBED_MODEL, RemoteModel(port_url(url, EMBED_PORT), EMBED_MODEL)
                 )
-                print(json.dumps(dataclasses.asdict(report)), flush=True)
+                indexer = Indexer(settings, store, embedder, llm, extract=False)
+                _index_files(indexer, todo, work_dir, deadline)
+                if extract and time.monotonic() < deadline:
+                    report = extract_pending(
+                        store,
+                        OpenAICompatClient(url),
+                        LLM_MODEL,
+                        workers=POD_WORKERS,
+                        deadline=deadline,
+                        max_tokens=POD_MAX_TOKENS,
+                    )
+                    print(json.dumps(dataclasses.asdict(report)), flush=True)
+        except NoCapacityError as exc:  # nothing was created; try again next round
+            print(f"no vLLM pod this round: {str(exc)[:160]}", flush=True)
+            time.sleep(CAPACITY_WAIT_S)
     print(json.dumps(store.stats(), default=str))
 
 
@@ -180,10 +188,14 @@ def _parse_on_pods(client, settings, files, work_dir, pods: int, rounds: int) ->
 
     def one_pod(batch: list[Path]) -> dict[Path, str]:
         deadline = _pod_deadline(settings)
-        with mineru_pod(client, settings) as url:
-            return ingestion.parse_pdfs_remote(
-                batch, url, work_dir, settings.mineru_backend, deadline=deadline
-            )
+        try:
+            with mineru_pod(client, settings) as url:
+                return ingestion.parse_pdfs_remote(
+                    batch, url, work_dir, settings.mineru_backend, deadline=deadline
+                )
+        except NoCapacityError as exc:  # nothing was created; the batch waits a round
+            print(f"  no pod this round: {str(exc)[:160]}", flush=True)
+            return {}
 
     for round_no in range(1, rounds + 1):
         pending = [f for f in files if not _parsed(f, work_dir)]
@@ -200,6 +212,8 @@ def _parse_on_pods(client, settings, files, work_dir, pods: int, rounds: int) ->
         for failures in results:
             for path, error in failures.items():
                 print(f"  parse failed: {path.name}: {error[:200]}", flush=True)
+        if len([f for f in files if not _parsed(f, work_dir)]) == len(pending):
+            time.sleep(CAPACITY_WAIT_S)  # no progress (e.g. no GPUs free): wait, then retry
 
 
 def _precaption(settings, store, llm, files: list[Path], work_dir: Path) -> None:
