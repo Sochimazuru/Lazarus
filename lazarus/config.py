@@ -32,6 +32,7 @@ class Settings:
     max_figures_per_doc: int
     mineru_api_url: str
     mineru_backend: str
+    data_dir: str
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -54,4 +55,5 @@ class Settings:
             max_figures_per_doc=int(os.getenv("LAZARUS_MAX_FIGURES_PER_DOC", "12")),
             mineru_api_url=os.getenv("LAZARUS_MINERU_API_URL", "").strip(),
             mineru_backend=os.getenv("LAZARUS_MINERU_BACKEND", "pipeline"),
+            data_dir=os.getenv("LAZARUS_DATA_DIR", "data"),
         )
