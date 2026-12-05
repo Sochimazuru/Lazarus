@@ -63,6 +63,8 @@ MAX_INPUT_CHARS = 12_000  # keeps prompt + reply inside an 8k-token context
 
 # Output contract, enforced token by token by servers that support structured output
 # (vLLM): replies always parse, and the item caps make them end well within the budget.
+# No string-length limits: they make the token constraint so costly that vLLM's throughput
+# fell from hundreds to under 20 tokens/s.
 GRAPH_SCHEMA = {
     "type": "object",
     "properties": {
@@ -72,9 +74,9 @@ GRAPH_SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "maxLength": 80},
+                    "name": {"type": "string"},
                     "type": {"type": "string", "enum": list(ENTITY_TYPES)},
-                    "description": {"type": "string", "maxLength": 160},
+                    "description": {"type": "string"},
                 },
                 "required": ["name", "type", "description"],
             },
@@ -85,10 +87,10 @@ GRAPH_SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
-                    "source": {"type": "string", "maxLength": 80},
-                    "relation": {"type": "string", "maxLength": 40},
-                    "target": {"type": "string", "maxLength": 80},
-                    "evidence": {"type": "string", "maxLength": 200},
+                    "source": {"type": "string"},
+                    "relation": {"type": "string"},
+                    "target": {"type": "string"},
+                    "evidence": {"type": "string"},
                     "stated": {"type": "boolean"},
                 },
                 "required": ["source", "relation", "target", "evidence", "stated"],
