@@ -32,6 +32,7 @@ lazarus = "lazarus.cli:main"
 [tool.ruff]
 line-length = 100
 target-version = "py310"
+extend-exclude = ["process_document.py"]  # kept close to upstream RAG-Anything
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "N", "W"]
