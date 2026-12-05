@@ -29,20 +29,24 @@ log = logging.getLogger(__name__)
 
 GRAPHQL = "https://api.runpod.io/graphql"
 POD_PREFIX = "lazarus-"
-# 16 GB+ cards, cheapest first (Dec 2026 community prices $0.16-0.39/hr). Community cloud
-# is tried before Secure cloud; any pod priced over the cap is deleted at once anyway.
+# Ampere/Ada cards with 16 GB+ (Blackwell needs newer CUDA builds than the pods install).
+# Pods are requested cheapest first, by RunPod's listed price, on Community or Secure
+# cloud, and only where that price is within the cap.
 GPU_TYPES = [
     "NVIDIA RTX A5000",
     "NVIDIA RTX A4000",
     "NVIDIA RTX A4500",
     "NVIDIA RTX 4000 Ada Generation",
-    "NVIDIA GeForce RTX 3090",
     "NVIDIA RTX 2000 Ada Generation",
-    "NVIDIA L4",
+    "NVIDIA GeForce RTX 3090",
+    "NVIDIA GeForce RTX 3090 Ti",
+    "NVIDIA GeForce RTX 4080",
+    "NVIDIA GeForce RTX 4080 SUPER",
     "NVIDIA RTX A6000",
     "NVIDIA GeForce RTX 4090",
 ]
 CLOUD_TYPES = ["COMMUNITY", "SECURE"]
+PRICES = "query { gpuTypes { id communityPrice securePrice communityCloud secureCloud } }"
 IMAGE = "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04"
 PORT = 8000
 LOG_PORT = 8001  # the pod serves its setup and service logs here, for debugging
@@ -124,6 +128,10 @@ class NoCapacityError(RuntimeError):
     pass
 
 
+class OverPriceError(NoCapacityError, PodGuardError):
+    """A pod came up above the price cap; it is deleted at once and retried later."""
+
+
 @dataclass
 class RunPodClient:
     """Minimal RunPod GraphQL client: balance, list, deploy and terminate pods."""
@@ -149,21 +157,36 @@ class RunPodClient:
     def list_pods(self) -> list[dict]:
         return self._gql(PODS)["myself"]["pods"] or []
 
-    def create_pod(self, spec: dict) -> dict:
-        """Deploy on the first GPU type (and cloud) in the lists that has capacity."""
+    def offers(self, max_usd_per_hr: float) -> list[tuple[float, str, str]]:
+        """(listed price, cloud, GPU type) within the cap, cheapest first."""
+        try:
+            listing = {g["id"]: g for g in self._gql(PRICES)["gpuTypes"]}
+        except (httpx.HTTPError, RuntimeError, KeyError) as exc:
+            log.warning("price list unavailable (%s); trying GPU types in order", exc)
+            return [(0.0, c, g) for c in CLOUD_TYPES for g in GPU_TYPES]
+        offers = []
+        for gpu in GPU_TYPES:
+            g = listing.get(gpu) or {}
+            for cloud, available, price in (
+                ("COMMUNITY", g.get("communityCloud"), g.get("communityPrice")),
+                ("SECURE", g.get("secureCloud"), g.get("securePrice")),
+            ):
+                if available and price and float(price) <= max_usd_per_hr:
+                    offers.append((float(price), cloud, gpu))
+        return sorted(offers)
+
+    def create_pod(self, spec: dict, max_usd_per_hr: float = float("inf")) -> dict:
+        """Deploy the cheapest listed offer within the cap that has free capacity."""
         errors = []
-        for cloud in CLOUD_TYPES:
-            for gpu in GPU_TYPES:
-                try:
-                    pod = self._gql(
-                        DEPLOY, {"input": {**spec, "gpuTypeId": gpu, "cloudType": cloud}}
-                    )
-                except RuntimeError as exc:
-                    errors.append(f"{cloud} {gpu}: {str(exc)[:80]}")
-                    continue
-                if pod["podFindAndDeployOnDemand"]:
-                    return pod["podFindAndDeployOnDemand"]
-        raise NoCapacityError("no GPU capacity: " + " | ".join(errors))
+        for price, cloud, gpu in self.offers(max_usd_per_hr):
+            try:
+                pod = self._gql(DEPLOY, {"input": {**spec, "gpuTypeId": gpu, "cloudType": cloud}})
+            except RuntimeError as exc:
+                errors.append(f"{cloud} {gpu} ${price:.2f}: {str(exc)[:60]}")
+                continue
+            if pod["podFindAndDeployOnDemand"]:
+                return pod["podFindAndDeployOnDemand"]
+        raise NoCapacityError("no GPU capacity within the cap: " + " | ".join(errors))
 
     def delete_pod(self, pod_id: str) -> None:
         try:
@@ -270,12 +293,14 @@ def gpu_pod(
     started = time.monotonic()
     cost_hr = cap_hr
     try:
-        pod = client.create_pod(pod_spec(POD_PREFIX + secrets.token_hex(3), max_min, recipe))
+        pod = client.create_pod(
+            pod_spec(POD_PREFIX + secrets.token_hex(3), max_min, recipe), max_usd_per_hr=cap_hr
+        )
         pod_id = pod["id"]
         cost_hr = float(pod.get("costPerHr") or cap_hr)
         log.info("%s pod %s created at $%.3f/hr (cap $%.2f)", recipe.label, pod_id, cost_hr, cap_hr)
-        if cost_hr > cap_hr:
-            raise PodGuardError(f"pod price ${cost_hr:.3f}/hr is over the ${cap_hr:.2f} cap")
+        if cost_hr > cap_hr:  # listed and actual price can differ; never keep an over-cap pod
+            raise OverPriceError(f"pod price ${cost_hr:.3f}/hr is over the ${cap_hr:.2f} cap")
 
         url = f"https://{pod_id}-{PORT}.proxy.runpod.net"
         deadline = started + min(ready_timeout_s, max_min * 60)

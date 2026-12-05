@@ -31,6 +31,24 @@ class FakeRunPod:
             return httpx.Response(200, json={"status": "healthy"})
         body = json.loads(request.content)
         query, variables = body["query"], body.get("variables") or {}
+        if "gpuTypes" in query:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "gpuTypes": [
+                            {
+                                "id": g,
+                                "communityPrice": 0.16 + 0.01 * i,
+                                "securePrice": 0.25 + 0.3 * i,
+                                "communityCloud": True,
+                                "secureCloud": True,
+                            }
+                            for i, g in enumerate(runpod.GPU_TYPES)
+                        ]
+                    }
+                },
+            )
         if "clientBalance" in query:
             return httpx.Response(200, json={"data": {"myself": {"clientBalance": self.balance}}})
         if "podFindAndDeployOnDemand" in query:
@@ -189,5 +207,10 @@ def test_secure_cloud_is_tried_when_community_is_full(fake, client, pod_settings
     client.http = httpx.Client(transport=httpx.MockTransport(community_full))
     with mineru_pod(client, pod_settings):
         pass
-    assert len(seen) == len(runpod.GPU_TYPES) + 1
-    assert seen[-1] == ("SECURE", runpod.GPU_TYPES[0]) and fake.pods == {}
+    assert ("SECURE", runpod.GPU_TYPES[0]) in seen and fake.pods == {}
+
+
+def test_only_offers_within_the_cap_are_requested(client):
+    offers = client.offers(0.30)
+    assert offers == sorted(offers) and all(price <= 0.30 for price, _, _ in offers)
+    assert ("SECURE", runpod.GPU_TYPES[1]) not in [(c, g) for _, c, g in offers]  # $0.55
