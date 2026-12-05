@@ -265,17 +265,31 @@ def cmd_extract(settings: Settings, args: argparse.Namespace) -> None:
     if args.gpu:
         if not settings.runpod_key:
             sys.exit("--gpu needs RUNPOD_KEY")
-        deadline = _pod_deadline(settings)
-        with llm_pod(RunPodClient(settings.runpod_key), settings) as url:
-            report = extract_pending(
-                store,
-                OpenAICompatClient(url),
-                LLM_MODEL,
-                args.workers,
-                args.limit,
-                deadline=deadline,
-                max_tokens=POD_MAX_TOKENS,
-            )
+        client = RunPodClient(settings.runpod_key)
+        for round_no in range(1, args.rounds + 1):  # one pod per round, each before its cap
+            left = store.count_pending_graph()
+            if not left:
+                break
+            print(f"extraction round {round_no}: {left} chunks", flush=True)
+            deadline = _pod_deadline(settings)
+            try:
+                with llm_pod(client, settings) as url:
+                    report = extract_pending(
+                        store,
+                        OpenAICompatClient(url),
+                        LLM_MODEL,
+                        args.workers,
+                        args.limit,
+                        deadline=deadline,
+                        max_tokens=POD_MAX_TOKENS,
+                    )
+            except NoCapacityError as exc:
+                print(f"no vLLM pod this round: {str(exc)[:160]}", flush=True)
+                time.sleep(CAPACITY_WAIT_S)
+                continue
+            print(json.dumps(dataclasses.asdict(report)), flush=True)
+            if args.limit or report.chunks == report.failed:  # done, or no progress
+                break
     else:
         llm = _llm(settings)
         if llm is None:
@@ -371,6 +385,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--gpu", action="store_true", help=f"run {LLM_MODEL} on a temporary pod")
     p.add_argument("--workers", type=int, default=1, help="parallel LLM calls (32 for --gpu)")
     p.add_argument("--limit", type=int)
+    p.add_argument("--rounds", type=int, default=6, help="max pods one after another (--gpu)")
     p.add_argument(
         "--redo-empty",
         action="store_true",
