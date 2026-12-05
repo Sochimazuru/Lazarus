@@ -160,6 +160,7 @@ def test_bad_replies_stay_pending_and_empty_graphs_can_be_redone(
     fake_openrouter.replies.extend([empty] * n)
     extract_pending(store, llm, settings.llm_model)
     assert store.pending_graph_chunks() == []
-    assert store.reset_empty_graphs() == n  # cached empties dropped too
-    fake_openrouter.replies.extend([GRAPH] * n)
+    redo = store.reset_empty_graphs(min_chars=0)  # the equation chunk is left done
+    assert 0 < redo < n and len(store.pending_graph_chunks()) == redo
+    fake_openrouter.replies.extend([GRAPH] * redo)  # cached empties were dropped
     assert extract_pending(store, llm, settings.llm_model).relations > 0

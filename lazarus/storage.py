@@ -179,21 +179,28 @@ class Store:
             "UPDATE chunks SET graph_done = true WHERE id = ANY(%s)", (list(chunk_ids),)
         )
 
-    def reset_empty_graphs(self) -> int:
+    def reset_empty_graphs(self, min_chars: int = 300) -> int:
         """Re-queue chunks recorded with no relations, and drop cached empty extractions.
 
-        Repairs runs where unparseable replies were stored as "nothing found". Returns how
-        many chunks were re-queued; reference sections are skipped again on the next run.
+        Repairs runs where unparseable replies were stored as "nothing found". Short and
+        mostly-LaTeX chunks (proofs, equations) are left alone: an empty graph is expected
+        there. Returns how many chunks were re-queued.
         """
+        rows = self.conn.execute(
+            "SELECT id, content FROM chunks c WHERE graph_done "
+            "AND NOT EXISTS (SELECT 1 FROM relations r WHERE r.chunk_id = c.id)"
+        ).fetchall()
+        ids = [
+            cid
+            for cid, text in rows
+            if len(text) >= min_chars and text.count("\\") + text.count("$") <= len(text) / 40
+        ]
         self.conn.execute(
             "DELETE FROM llm_cache WHERE value::jsonb @> '{\"relations\": []}' "
             "AND jsonb_array_length(value::jsonb -> 'relations') = 0"
         )
-        cur = self.conn.execute(
-            "UPDATE chunks SET graph_done = false WHERE graph_done "
-            "AND NOT EXISTS (SELECT 1 FROM relations r WHERE r.chunk_id = chunks.id)"
-        )
-        return cur.rowcount
+        self.conn.execute("UPDATE chunks SET graph_done = false WHERE id = ANY(%s)", (ids,))
+        return len(ids)
 
     def pending_graph_chunks(self, after_id: int = 0, limit: int | None = None) -> list[Chunk]:
         """Chunks (id > ``after_id``) whose graph has not been extracted yet, in id order."""
