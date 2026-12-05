@@ -118,3 +118,11 @@ def test_query_over_budget_returns_402(client, llm):
     )
     resp = client.post("/query", headers=HEADERS, json={"query": "Why did SparseNet miss?"})
     assert resp.status_code == 402
+
+
+def test_metrics_counts_requests(client):
+    client.get("/status", headers=HEADERS)
+    client.get("/status", headers=HEADERS)
+    routes = client.get("/metrics", headers=HEADERS).json()["routes"]
+    assert routes["GET /status"]["requests"] == 2
+    assert routes["GET /status"]["errors"] == 0

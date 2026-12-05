@@ -9,12 +9,22 @@ from __future__ import annotations
 import logging
 import secrets
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import BackgroundTasks, Depends, FastAPI, Form, HTTPException, Security, UploadFile
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    Form,
+    HTTPException,
+    Request,
+    Security,
+    UploadFile,
+)
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 
@@ -25,6 +35,7 @@ from lazarus.humanize import humanize
 from lazarus.indexer import Indexer
 from lazarus.ingestion import TEXT_SUFFIXES
 from lazarus.llm import Budget, BudgetExceededError, OpenRouterClient
+from lazarus.observability import Metrics, configure_logging
 from lazarus.retrieval import keyword_search, matching_entities, retrieve
 from lazarus.storage import Store
 
@@ -68,6 +79,7 @@ def create_app(
     llm: OpenRouterClient | None = None,
     store_factory: Callable[[], Store] | None = None,
 ) -> FastAPI:
+    configure_logging()
     settings = settings or Settings.from_env()
     if not settings.api_key:
         raise RuntimeError("LAZARUS_API_KEY must be set")
@@ -94,6 +106,27 @@ def create_app(
             raise HTTPException(401, "invalid or missing X-API-Key")
 
     app = FastAPI(title="Lazarus", dependencies=[Depends(require_key)])
+    metrics = Metrics()
+    log.info(
+        "lazarus up: llm=%s vision=%s answer=%s embedding=%s (%d-dim) budget=$%.2f",
+        settings.llm_model,
+        settings.vision_model,
+        settings.answer_model,
+        embedder.model_name,
+        embedder.dim,
+        settings.max_spend_usd,
+    )
+
+    @app.middleware("http")
+    async def time_requests(request: Request, call_next):
+        start = time.perf_counter()
+        response = await call_next(request)
+        seconds = time.perf_counter() - start
+        metrics.record(f"{request.method} {request.url.path}", seconds, response.status_code < 500)
+        log.info(
+            "%s %s -> %d in %.3fs", request.method, request.url.path, response.status_code, seconds
+        )
+        return response
 
     def run_job(job_id: str, path: Path, source: str) -> None:
         with index_lock:
@@ -184,5 +217,9 @@ def create_app(
                 raise HTTPException(404, "unknown job")
             body["job"] = job
         return body
+
+    @app.get("/metrics")
+    def get_metrics() -> dict:
+        return {"routes": metrics.snapshot(), "index": store.stats()}
 
     return app
