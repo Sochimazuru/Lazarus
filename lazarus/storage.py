@@ -1,0 +1,217 @@
+"""PostgreSQL storage: pgvector for embeddings, tsvector for keyword search,
+plain tables for the knowledge graph, upload jobs and the LLM response cache.
+
+The embedding model name and dimension are pinned in ``meta`` when the schema is first
+created; opening the store with a different model raises, so queries are always embedded
+with the same model that built the index.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from collections.abc import Iterable
+from dataclasses import dataclass
+
+import numpy as np
+import psycopg
+from pgvector.psycopg import register_vector
+
+from lazarus.extraction import Entity, Relation
+
+
+class EmbeddingMismatchError(RuntimeError):
+    pass
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (key text PRIMARY KEY, value text NOT NULL);
+CREATE TABLE IF NOT EXISTS documents (
+    id text PRIMARY KEY,
+    source text NOT NULL,
+    title text NOT NULL,
+    indexed_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS chunks (
+    id bigserial PRIMARY KEY,
+    doc_id text NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    page int NOT NULL,
+    modality text NOT NULL,
+    content text NOT NULL,
+    embedding vector({dim}) NOT NULL,
+    tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', content)) STORED
+);
+CREATE INDEX IF NOT EXISTS chunks_embedding_idx ON chunks
+    USING hnsw (embedding vector_cosine_ops);
+CREATE INDEX IF NOT EXISTS chunks_tsv_idx ON chunks USING gin (tsv);
+CREATE TABLE IF NOT EXISTS entities (
+    key text PRIMARY KEY,
+    name text NOT NULL,
+    type text NOT NULL,
+    description text NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS relations (
+    id bigserial PRIMARY KEY,
+    doc_id text NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    chunk_id bigint NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+    source text NOT NULL,
+    relation text NOT NULL,
+    target text NOT NULL,
+    evidence text NOT NULL DEFAULT '',
+    stated boolean NOT NULL
+);
+CREATE INDEX IF NOT EXISTS relations_source_idx ON relations (lower(source));
+CREATE INDEX IF NOT EXISTS relations_target_idx ON relations (lower(target));
+CREATE TABLE IF NOT EXISTS jobs (
+    id text PRIMARY KEY,
+    source text NOT NULL,
+    status text NOT NULL,
+    doc_id text,
+    error text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS llm_cache (key text PRIMARY KEY, value text NOT NULL);
+"""
+
+
+@dataclass(frozen=True)
+class Chunk:
+    id: int
+    doc_id: str
+    page: int
+    modality: str
+    content: str
+
+
+class Store:
+    def __init__(self, dsn: str, embedding_model: str, dim: int):
+        self.conn = psycopg.connect(dsn, autocommit=True)
+        self.conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        register_vector(self.conn)
+        self.conn.execute(SCHEMA.format(dim=int(dim)))
+        pinned = dict(self.conn.execute("SELECT key, value FROM meta").fetchall())
+        wanted = {"embedding_model": embedding_model, "embedding_dim": str(dim)}
+        if not pinned:
+            for key, value in wanted.items():
+                self.conn.execute("INSERT INTO meta VALUES (%s, %s)", (key, value))
+        elif pinned != wanted:
+            raise EmbeddingMismatchError(
+                f"index was built with {pinned}, but this process uses {wanted}"
+            )
+        self.embedding_model = embedding_model
+        self.dim = dim
+
+    def close(self) -> None:
+        self.conn.close()
+
+    # documents and chunks
+    def replace_document(self, doc_id: str, source: str, title: str) -> None:
+        """(Re)create a document row; old chunks and relations cascade away."""
+        with self.conn.transaction():
+            self.conn.execute("DELETE FROM documents WHERE id = %s", (doc_id,))
+            self.conn.execute(
+                "INSERT INTO documents (id, source, title) VALUES (%s, %s, %s)",
+                (doc_id, source, title),
+            )
+
+    def add_chunk(
+        self, doc_id: str, page: int, modality: str, content: str, embedding: np.ndarray
+    ) -> int:
+        row = self.conn.execute(
+            "INSERT INTO chunks (doc_id, page, modality, content, embedding) "
+            "VALUES (%s, %s, %s, %s, %s) RETURNING id",
+            (doc_id, page, modality, content, np.asarray(embedding, dtype=np.float32)),
+        ).fetchone()
+        return int(row[0])
+
+    def chunks(self, ids: Iterable[int]) -> dict[int, Chunk]:
+        rows = self.conn.execute(
+            "SELECT id, doc_id, page, modality, content FROM chunks WHERE id = ANY(%s)",
+            (list(ids),),
+        ).fetchall()
+        return {r[0]: Chunk(*r) for r in rows}
+
+    # knowledge graph
+    def add_graph(
+        self, doc_id: str, chunk_id: int, entities: list[Entity], relations: list[Relation]
+    ) -> None:
+        with self.conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO entities (key, name, type, description) VALUES (%s, %s, %s, %s) "
+                "ON CONFLICT (key) DO UPDATE SET "
+                "type = CASE WHEN entities.type = 'Other' THEN EXCLUDED.type "
+                "ELSE entities.type END, "
+                "description = CASE WHEN entities.description = '' THEN EXCLUDED.description "
+                "ELSE entities.description END",
+                [(e.name.lower(), e.name, e.type, e.description) for e in entities],
+            )
+            cur.executemany(
+                "INSERT INTO relations (doc_id, chunk_id, source, relation, target, evidence, "
+                "stated) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                [
+                    (doc_id, chunk_id, r.source, r.relation, r.target, r.evidence, r.stated)
+                    for r in relations
+                ],
+            )
+
+    def triples_for(self, name: str) -> list[tuple[str, str, str, bool, int]]:
+        """Edges touching an entity: (source, relation, target, stated, chunk_id)."""
+        return self.conn.execute(
+            "SELECT source, relation, target, stated, chunk_id FROM relations "
+            "WHERE lower(source) = lower(%s) OR lower(target) = lower(%s) ORDER BY id",
+            (name, name),
+        ).fetchall()
+
+    # jobs
+    def create_job(self, source: str) -> str:
+        job_id = uuid.uuid4().hex[:12]
+        self.conn.execute(
+            "INSERT INTO jobs (id, source, status) VALUES (%s, %s, 'pending')", (job_id, source)
+        )
+        return job_id
+
+    def update_job(
+        self, job_id: str, status: str, doc_id: str | None = None, error: str | None = None
+    ) -> None:
+        self.conn.execute(
+            "UPDATE jobs SET status = %s, doc_id = coalesce(%s, doc_id), error = %s, "
+            "updated_at = now() WHERE id = %s",
+            (status, doc_id, error, job_id),
+        )
+
+    def job(self, job_id: str) -> dict | None:
+        row = self.conn.execute(
+            "SELECT id, source, status, doc_id, error FROM jobs WHERE id = %s", (job_id,)
+        ).fetchone()
+        return (
+            dict(zip(("id", "source", "status", "doc_id", "error"), row, strict=True))
+            if row
+            else None
+        )
+
+    # LLM response cache, keyed by model + prompt hash, so re-indexing costs nothing
+    def cache_get(self, key: str) -> object | None:
+        row = self.conn.execute("SELECT value FROM llm_cache WHERE key = %s", (key,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def cache_set(self, key: str, value: object) -> None:
+        self.conn.execute(
+            "INSERT INTO llm_cache VALUES (%s, %s) ON CONFLICT (key) DO UPDATE "
+            "SET value = EXCLUDED.value",
+            (key, json.dumps(value)),
+        )
+
+    def stats(self) -> dict:
+        one = lambda sql: self.conn.execute(sql).fetchone()[0]  # noqa: E731
+        return {
+            "documents": one("SELECT count(*) FROM documents"),
+            "chunks": one("SELECT count(*) FROM chunks"),
+            "entities": one("SELECT count(*) FROM entities"),
+            "relations": one("SELECT count(*) FROM relations"),
+            "jobs_pending": one("SELECT count(*) FROM jobs WHERE status IN ('pending', 'running')"),
+            "jobs_failed": one("SELECT count(*) FROM jobs WHERE status = 'failed'"),
+            "last_indexed": one("SELECT max(indexed_at) FROM documents"),
+            "embedding_model": self.embedding_model,
+            "embedding_dim": self.dim,
+        }

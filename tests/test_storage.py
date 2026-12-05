@@ -1,0 +1,53 @@
+import numpy as np
+import pytest
+
+from lazarus.extraction import Entity, Relation
+from lazarus.storage import EmbeddingMismatchError, Store
+
+
+def test_insert_and_query_chunks_and_triples(dsn):
+    store = Store(dsn, "fake-model", 4)
+    store.replace_document("d1", "paper.pdf", "Paper")
+    cid = store.add_chunk("d1", 2, "text", "SparseNet reached 71.2%", np.ones(4))
+    store.add_graph(
+        "d1",
+        cid,
+        [Entity("SparseNet", "Model", "a model"), Entity("71.2% accuracy", "Value", "")],
+        [Relation("SparseNet", "achieved", "71.2% accuracy", "reached 71.2%", True)],
+    )
+    assert store.chunks([cid])[cid].page == 2
+    assert store.triples_for("sparsenet") == [
+        ("SparseNet", "achieved", "71.2% accuracy", True, cid)
+    ]
+    stats = store.stats()
+    assert (stats["documents"], stats["chunks"], stats["entities"], stats["relations"]) == (
+        1,
+        1,
+        2,
+        1,
+    )
+
+
+def test_reindexing_a_document_replaces_its_chunks(dsn):
+    store = Store(dsn, "fake-model", 4)
+    for _ in range(2):
+        store.replace_document("d1", "paper.pdf", "Paper")
+        store.add_chunk("d1", 1, "text", "x", np.ones(4))
+    assert store.stats()["chunks"] == 1
+
+
+def test_embedding_model_is_pinned(dsn):
+    Store(dsn, "model-a", 4).close()
+    Store(dsn, "model-a", 4).close()  # same model reopens fine
+    with pytest.raises(EmbeddingMismatchError):
+        Store(dsn, "model-b", 4)
+
+
+def test_jobs_and_cache(dsn):
+    store = Store(dsn, "fake-model", 4)
+    job = store.create_job("paper.pdf")
+    store.update_job(job, "done", doc_id="d1")
+    assert store.job(job)["status"] == "done" and store.job(job)["doc_id"] == "d1"
+    assert store.cache_get("k") is None
+    store.cache_set("k", {"a": 1})
+    assert store.cache_get("k") == {"a": 1}

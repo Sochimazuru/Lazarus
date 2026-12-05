@@ -1,6 +1,8 @@
 import json
+import os
 
 import httpx
+import psycopg
 import pytest
 
 from lazarus.llm import Budget, OpenRouterClient
@@ -58,3 +60,23 @@ def llm(fake_openrouter):
         min_credit_usd=0.50,
         http=httpx.Client(transport=httpx.MockTransport(fake_openrouter.handler)),
     )
+
+
+@pytest.fixture(scope="session")
+def _pg_uri(tmp_path_factory):
+    """CI provides LAZARUS_TEST_DATABASE_URL; locally an embedded Postgres (pgserver) is used."""
+    uri = os.getenv("LAZARUS_TEST_DATABASE_URL")
+    if uri:
+        yield uri
+        return
+    pgserver = pytest.importorskip("pgserver")
+    server = pgserver.get_server(tmp_path_factory.mktemp("pg"), cleanup_mode="stop")
+    yield server.get_uri()
+    server.cleanup()
+
+
+@pytest.fixture
+def dsn(_pg_uri):
+    with psycopg.connect(_pg_uri, autocommit=True) as conn:
+        conn.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
+    return _pg_uri
