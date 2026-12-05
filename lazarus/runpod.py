@@ -138,7 +138,7 @@ def teardown(client: RunPodClient, pod_id: str, attempts: int = 5) -> None:
     log.error("POD %s MAY STILL BE RUNNING: run `lazarus pods --cleanup` now", pod_id)
 
 
-def _raise_on_sigterm(signum, frame):  # noqa: ARG001
+def _raise_on_sigterm(signum, frame):
     raise KeyboardInterrupt("SIGTERM")
 
 
