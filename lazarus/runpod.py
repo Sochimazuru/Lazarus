@@ -42,6 +42,7 @@ PORT = 8000
 PACKAGES = '"mineru[core]==3.4.5" six torch==2.8.0 torchvision==0.23.0'
 TORCH_INDEX = "https://download.pytorch.org/whl/cu126"
 LOG_PORT = 8001  # the pod serves its setup and MinerU logs here, for debugging
+START_MARK = "=== container start"
 FATAL_LOG_SIGNS = ("mineru-api: command not found", "Traceback (most recent call last)")
 
 DEPLOY = """mutation Deploy($input: PodFindAndDeployOnDemandInput!) {
@@ -115,15 +116,19 @@ def pod_spec(name: str, max_minutes: float) -> dict:
     # dependencies in seconds where pip backtracks for 10+ minutes; torch is pinned to a
     # CUDA 12.6 build because PyPI's default wheel targets CUDA 13, which needs a newer
     # driver than many community hosts have.
+    # Logs are appended and every container start is marked, so a restart loop shows up
+    # and only the latest attempt is judged.
     script = (
-        f"mkdir -p /logs; (python -m http.server {LOG_PORT} -d /logs >/dev/null 2>&1 &); "
+        "mkdir -p /logs; "
+        f'echo "{START_MARK} $(date -u +%T)" | tee -a /logs/setup.log >> /logs/mineru.log; '
+        f"(python -m http.server {LOG_PORT} -d /logs >/dev/null 2>&1 &); "
         f"(sleep {int(max_minutes * 60)}; runpodctl remove pod $RUNPOD_POD_ID) & "
         "{ apt-get update -qq && apt-get install -y -qq libgl1 libglib2.0-0; "
         f"pip install -q uv && uv pip install --system --break-system-packages {PACKAGES} "
         f"--extra-index-url {TORCH_INDEX} --index-strategy unsafe-best-match; "
-        "} > /logs/setup.log 2>&1; "
+        '} >> /logs/setup.log 2>&1; echo "setup exit $?" >> /logs/setup.log; '
         f"MINERU_MODEL_SOURCE=huggingface mineru-api --host 0.0.0.0 --port {PORT} "
-        "> /logs/mineru.log 2>&1"
+        ">> /logs/mineru.log 2>&1"
     )
     return {
         "name": name,
@@ -138,17 +143,30 @@ def pod_spec(name: str, max_minutes: float) -> dict:
     }
 
 
-def pod_logs(http: httpx.Client, pod_id: str, tail: int = 2000) -> str:
-    """Last lines of the pod's setup and MinerU logs (empty if the pod cannot be reached)."""
+def pod_logs(http: httpx.Client, pod_id: str, tail: int = 3000) -> str:
+    """The pod's setup and MinerU logs for its latest container start (empty if unreachable).
+
+    Earlier starts are summarised by count: a restart loop means setup keeps failing.
+    """
     out = []
     for name in ("setup.log", "mineru.log"):
         try:
             resp = http.get(f"https://{pod_id}-{LOG_PORT}.proxy.runpod.net/{name}", timeout=10)
-            if resp.status_code == 200:
-                out.append(f"--- {name} ---\n{resp.text[-tail:]}")
         except httpx.HTTPError:
-            pass
+            continue
+        if resp.status_code != 200:
+            continue
+        starts = resp.text.split(START_MARK)
+        latest = starts[-1][-tail:]
+        if name == "setup.log" and len(starts) > 2:
+            first = starts[1][-tail:]
+            out.append(f"--- setup.log, first of {len(starts) - 1} starts ---\n{first}")
+        out.append(f"--- {name}, latest start ---\n{latest}")
     return "\n".join(out)
+
+
+def _latest_mineru_log(logs: str) -> str:
+    return logs.split("--- mineru.log, latest start ---")[-1] if "mineru.log" in logs else ""
 
 
 def teardown(client: RunPodClient, pod_id: str, attempts: int = 5) -> None:
@@ -214,7 +232,7 @@ def mineru_pod(
             if time.monotonic() - last_log_check > 60:  # stop paying for a pod that broke
                 last_log_check = time.monotonic()
                 logs = pod_logs(client.http, pod_id)
-                if any(sign in logs for sign in FATAL_LOG_SIGNS):
+                if any(sign in _latest_mineru_log(logs) for sign in FATAL_LOG_SIGNS):
                     raise PodGuardError(f"MinerU failed to start on the pod\n{logs}")
             time.sleep(poll_s)
         log.info("MinerU API ready at %s after %.0fs", url, time.monotonic() - started)

@@ -140,7 +140,19 @@ def test_broken_pod_is_dropped_as_soon_as_its_log_shows_it(fake, client, pod_set
     clock = iter(range(0, 10_000, 61))
     monkeypatch.setattr(runpod.time, "monotonic", lambda: next(clock))
     fake.ready_after = 10**6
-    fake.pod_log = "bash: line 1: mineru-api: command not found"
+    fake.pod_log = "=== container start 10:00\nbash: line 1: mineru-api: command not found"
     with pytest.raises(PodGuardError, match="failed to start"), mineru_pod(client, pod_settings):
         pass
     assert fake.pods == {} and fake.deleted == ["pod1"]
+
+
+def test_stale_failure_from_an_earlier_container_start_is_ignored(fake, client, pod_settings):
+    # First start failed; the second is still installing and then becomes healthy.
+    fake.pod_log = (
+        "=== container start 10:00\nbash: mineru-api: command not found\n"
+        "=== container start 10:02\n"
+    )
+    with mineru_pod(client, pod_settings) as url:
+        assert url.endswith(".proxy.runpod.net")
+    logs = runpod.pod_logs(client.http, "pod1")
+    assert "first of 2 starts" in logs
