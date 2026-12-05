@@ -1,0 +1,82 @@
+import json
+
+from lazarus.extraction import extract_graph, parse_graph
+
+SNIPPET = "Our model achieved 75% accuracy (vs target 90%) on Dataset Z."
+
+REPLY = {
+    "entities": [
+        {"name": "Model X", "type": "Model", "description": "the authors' model"},
+        {"name": "75% accuracy", "type": "Value", "description": "achieved accuracy"},
+        {"name": "90% accuracy", "type": "Value", "description": "target accuracy"},
+        {"name": "Dataset Z", "type": "Dataset", "description": ""},
+    ],
+    "relations": [
+        {
+            "source": "Model X",
+            "relation": "achieved",
+            "target": "75% accuracy",
+            "evidence": "achieved 75% accuracy",
+            "stated": True,
+        },
+        {
+            "source": "Model X",
+            "relation": "targeted",
+            "target": "90% accuracy",
+            "evidence": "vs target 90%",
+            "stated": True,
+        },
+        {
+            "source": "model x",
+            "relation": "Evaluated On",
+            "target": "Dataset Z",
+            "evidence": "on Dataset Z",
+            "stated": True,
+        },
+    ],
+}
+
+
+def test_extract_graph_identifies_metric_value(llm, fake_openrouter):
+    fake_openrouter.replies.append(json.dumps(REPLY))
+    entities, relations = extract_graph(SNIPPET, llm, "openai/gpt-5.4-nano")
+    values = {e.name for e in entities if e.type == "Value"}
+    assert "75% accuracy" in values
+    assert ("Model X", "achieved", "75% accuracy") in {
+        (r.source, r.relation, r.target) for r in relations
+    }
+    request = fake_openrouter.requests[0]
+    assert request["response_format"] == {"type": "json_object"}
+    assert SNIPPET in request["messages"][0]["content"]
+
+
+def test_parse_graph_normalises_and_closes_graph():
+    raw = (
+        "```json\n"
+        + json.dumps(
+            {
+                "entities": [{"name": "Model X", "type": "Robot"}],
+                "relations": [
+                    {
+                        "source": "model x",
+                        "relation": "Caused By",
+                        "target": "Overfitting",
+                        "evidence": "",
+                        "stated": "yes",
+                    },
+                    {"source": "", "relation": "x", "target": "y"},
+                ],
+            }
+        )
+        + "\n```"
+    )
+    entities, relations = parse_graph(raw)
+    assert {e.name: e.type for e in entities} == {"Model X": "Other", "Overfitting": "Other"}
+    assert relations[0].relation == "caused_by"
+    assert relations[0].source == "Model X"
+    assert relations[0].stated is False  # only a literal true counts as author-stated
+    assert len(relations) == 1
+
+
+def test_parse_graph_tolerates_garbage():
+    assert parse_graph("not json") == ([], [])
