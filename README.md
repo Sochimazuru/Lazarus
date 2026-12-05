@@ -52,18 +52,42 @@ Every paid call is checked **before** it is sent:
 When the OpenRouter budget runs out during indexing, graph extraction stops but chunks stay
 searchable. Over-budget queries return HTTP 402. Check balances any time with `lazarus balance`.
 
-## Setup
+## Setup (after cloning)
 
-Requires Python 3.10+ and PostgreSQL with pgvector.
+You need Python 3.10+, [uv](https://docs.astral.sh/uv/), Docker, and on Windows WSL 2
+(Ubuntu). A fresh clone starts with an **empty index**: you build your own from papers you
+choose. Keys are optional, and each one unlocks more:
+
+| Key | What it adds | Without it |
+|---|---|---|
+| `LAZARUS_API_KEY` (any secret you pick) | the REST API and web UI | CLI only |
+| `OPENROUTER_KEY` | answers, figure captions | `lazarus index --no-llm` and search still work; `query` needs it |
+| `RUNPOD_KEY` | fast GPU parsing, embedding and graph extraction | everything runs on your CPU (slow for PDFs) |
 
 ```bash
-cp .env.example .env            # add OPENROUTER_KEY, RUNPOD_KEY, LAZARUS_API_KEY
-docker compose up -d db         # PostgreSQL 17 + pgvector on localhost:5432
-uv venv && uv pip install -e ".[embed,dev]"
-lazarus balance                 # OpenRouter credit, RunPod balance, running pods
+git clone https://github.com/Sochimazuru/Lazarus && cd Lazarus
+cp .env.example .env                  # fill in the keys you have
+docker compose up -d db               # Postgres 17 + pgvector on localhost:5432, restarts itself
+uv venv && source .venv/bin/activate
+uv pip install torch --index-url https://download.pytorch.org/whl/cpu   # CPU build, ~200 MB
+uv pip install -e ".[embed,viz,dev]"
+lazarus balance                       # checks your OpenRouter and RunPod keys
 ```
 
-Install `.[parse]` to run MinerU locally. Without it, use `--gpu` to parse on a temporary RunPod pod.
+Then build an index and use it:
+
+```bash
+lazarus fetch --limit 20                          # recent arXiv papers reporting failures
+lazarus index --gpu data/papers                   # or: lazarus index --no-llm data/papers (free, CPU)
+lazarus query "Why did <some method> fail to beat its baseline?"
+lazarus serve                                     # then open http://localhost:8000/ui/
+```
+
+To index your own work instead, point `index` at a folder of PDFs, Markdown or text files
+(an Obsidian vault works). Rough costs from our runs: about $0.011 of RunPod per paper with
+`--gpu` (parse, embed, graph), plus about $0.0005 of OpenRouter per figure caption and
+$0.002 per question. Install `.[parse]` to run MinerU locally without RunPod (needs a few
+GB of model downloads; CPU parsing takes minutes per paper).
 
 ## Command line
 
