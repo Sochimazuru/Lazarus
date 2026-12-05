@@ -6,6 +6,7 @@ import argparse
 import dataclasses
 import json
 import sys
+import time
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -127,16 +128,24 @@ def cmd_index(settings: Settings, args: argparse.Namespace) -> None:
         # locally with the same model, so vectors share one space.
         if settings.embedding_model != EMBED_MODEL:
             sys.exit(f"--gpu embeds with {EMBED_MODEL}; the index uses {settings.embedding_model}")
+        deadline = _pod_deadline(settings)
         with llm_pod(RunPodClient(settings.runpod_key), settings) as url:
             embedder = Embedder(EMBED_MODEL, RemoteModel(port_url(url, EMBED_PORT), EMBED_MODEL))
             store = _store(settings, embedder)
             _index_files(Indexer(settings, store, embedder, llm, extract=False), files, work_dir)
             if not (args.no_llm or args.no_graph):
-                report = extract_pending(store, OpenAICompatClient(url), LLM_MODEL, workers=32)
+                report = extract_pending(
+                    store, OpenAICompatClient(url), LLM_MODEL, workers=64, deadline=deadline
+                )
                 print(json.dumps(dataclasses.asdict(report)))
         print(json.dumps(store.stats(), default=str))
     if llm:
         print(f"OpenRouter spend this run: ${llm.budget.spent_usd:.4f}")
+
+
+def _pod_deadline(settings: Settings) -> float:
+    """Stop pod work 3 minutes before the pod's dead-man switch removes it."""
+    return time.monotonic() + (settings.runpod_max_minutes - 3) * 60
 
 
 def _index_files(indexer, files: list[Path], work_dir: Path) -> None:
@@ -163,9 +172,15 @@ def cmd_extract(settings: Settings, args: argparse.Namespace) -> None:
     if args.gpu:
         if not settings.runpod_key:
             sys.exit("--gpu needs RUNPOD_KEY")
+        deadline = _pod_deadline(settings)
         with llm_pod(RunPodClient(settings.runpod_key), settings) as url:
             report = extract_pending(
-                store, OpenAICompatClient(url), LLM_MODEL, args.workers, args.limit
+                store,
+                OpenAICompatClient(url),
+                LLM_MODEL,
+                args.workers,
+                args.limit,
+                deadline=deadline,
             )
     else:
         llm = _llm(settings)
@@ -234,7 +249,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     p = sub.add_parser("extract", help="build the knowledge graph for chunks that lack it")
     p.add_argument("--gpu", action="store_true", help=f"run {LLM_MODEL} on a temporary pod")
-    p.add_argument("--workers", type=int, default=1, help="parallel LLM calls (32 for --gpu)")
+    p.add_argument("--workers", type=int, default=1, help="parallel LLM calls (64 for --gpu)")
     p.add_argument("--limit", type=int)
     p = sub.add_parser("query", help="ask why a project failed")
     p.add_argument("text")

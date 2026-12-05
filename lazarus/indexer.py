@@ -139,15 +139,21 @@ def extract_pending(
     workers: int = 1,
     limit: int | None = None,
     batch: int = 128,
+    deadline: float | None = None,
 ) -> ExtractReport:
     """Extract the graph for every chunk not done yet; resumable and cached.
 
     LLM calls run ``workers`` at a time (a vLLM server batches them); database writes stay
     on this thread. Reference and acknowledgement sections are marked done without a call.
+    ``deadline`` (a ``time.monotonic()`` value) stops it between batches, e.g. before a
+    pod's time cap; whatever is left stays pending for the next run.
     """
     report, start, after = ExtractReport(), time.perf_counter(), 0
     with ThreadPoolExecutor(workers) as pool:
         while limit is None or report.chunks < limit:
+            if deadline is not None and time.monotonic() > deadline:
+                report.stopped = "deadline reached; remaining chunks stay pending"
+                break
             size = batch if limit is None else min(batch, limit - report.chunks)
             chunks = store.pending_graph_chunks(after, size)
             if not chunks:

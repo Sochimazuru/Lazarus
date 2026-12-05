@@ -120,3 +120,21 @@ def test_reference_sections_are_not_sent_for_extraction():
     assert not wants_graph("References\n[1] A. Author. Some paper. 2025.")
     assert not wants_graph("7 Acknowledgements\nWe thank ...")
     assert wants_graph("5 Results\nSparseNet missed the 80% target.")
+
+
+def test_extraction_stops_at_deadline_and_leaves_chunks_pending(
+    tmp_path, monkeypatch, dsn, settings, embedder, llm, fake_openrouter
+):
+    import time
+
+    from lazarus.indexer import extract_pending
+
+    _fake_mineru(monkeypatch)
+    pdf = tmp_path / "paper.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    store = Store(dsn, embedder.model_name, embedder.dim)
+    Indexer(settings, store, embedder, llm, extract=False).index(pdf, tmp_path / "work")
+    pending = len(store.pending_graph_chunks())
+    report = extract_pending(store, llm, settings.llm_model, deadline=time.monotonic() - 1)
+    assert "deadline" in report.stopped and report.chunks == 0
+    assert len(store.pending_graph_chunks()) == pending and fake_openrouter.requests == []
