@@ -40,10 +40,17 @@ GPU_TYPES = [
 IMAGE = "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04"
 PORT = 8000
 LOG_PORT = 8001  # the pod serves its setup and service logs here, for debugging
+EMBED_PORT = 8002  # vLLM pods also serve the embedding model here
 START_MARK = "=== container start"
-FATAL_LOG_SIGNS = ("command not found", "Traceback (most recent call last)")
-# Open model for graph extraction on a pod; small enough for a 16 GB card.
+FATAL_LOG_SIGNS = (
+    "command not found",
+    "Traceback (most recent call last)",
+    "error: unrecognized arguments",
+    "error: argument",
+)
+# Open model for graph extraction on a pod; with the embedder it fits a 16 GB card.
 LLM_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
+EMBED_MODEL = "Qwen/Qwen3-Embedding-0.6B"  # must match the index's pinned embedding model
 
 
 @dataclass(frozen=True)
@@ -81,9 +88,13 @@ VLLM = PodRecipe(
         "--extra-index-url https://download.pytorch.org/whl/cu128 "
         "--index-strategy unsafe-best-match"
     ),
+    # The embedder starts first; the LLM then takes most of the memory still free.
     serve=(
+        f"(vllm serve {EMBED_MODEL} --runner pooling --host 0.0.0.0 --port {EMBED_PORT} "
+        "--max-model-len 2048 --gpu-memory-utilization 0.15 &) ; "
+        f"until curl -sf localhost:{EMBED_PORT}/health; do sleep 5; done; "
         f"vllm serve {LLM_MODEL} --host 0.0.0.0 --port {PORT} --max-model-len 8192 "
-        "--gpu-memory-utilization 0.90 --max-num-seqs 64"
+        "--gpu-memory-utilization 0.70 --max-num-seqs 64"
     ),
     ready_path="/v1/models",
     ready=lambda r: r.status_code == 200 and LLM_MODEL in r.text,
@@ -174,7 +185,7 @@ def pod_spec(name: str, max_minutes: float, recipe: PodRecipe = MINERU) -> dict:
         "gpuCount": 1,
         "containerDiskInGb": 40,
         "volumeInGb": 0,
-        "ports": f"{PORT}/http,{LOG_PORT}/http",
+        "ports": f"{PORT}/http,{LOG_PORT}/http,{EMBED_PORT}/http",
         "startSsh": False,
         "dockerArgs": f"bash -lc '{script}'",
     }
@@ -292,6 +303,11 @@ def mineru_pod(client: RunPodClient, settings: Settings, **kwargs):
 def llm_pod(client: RunPodClient, settings: Settings, **kwargs):
     """A vLLM OpenAI-compatible server for ``LLM_MODEL``; yields its base URL."""
     return gpu_pod(client, settings, VLLM, **kwargs)
+
+
+def port_url(url: str, port: int) -> str:
+    """The proxy URL of another port on the same pod."""
+    return url.replace(f"-{PORT}.proxy", f"-{port}.proxy")
 
 
 def cleanup_pods(client: RunPodClient) -> list[str]:

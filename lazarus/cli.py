@@ -14,7 +14,16 @@ from lazarus.config import Settings
 from lazarus.ingestion import TEXT_SUFFIXES
 from lazarus.llm import Budget, OpenRouterClient
 from lazarus.observability import configure_logging
-from lazarus.runpod import LLM_MODEL, RunPodClient, cleanup_pods, llm_pod, mineru_pod
+from lazarus.runpod import (
+    EMBED_MODEL,
+    EMBED_PORT,
+    LLM_MODEL,
+    RunPodClient,
+    cleanup_pods,
+    llm_pod,
+    mineru_pod,
+    port_url,
+)
 
 SKIP_DIRS = {".obsidian", ".git", ".trash", "node_modules"}
 
@@ -81,24 +90,24 @@ def cmd_fetch(settings: Settings, args: argparse.Namespace) -> None:
 
 
 def cmd_index(settings: Settings, args: argparse.Namespace) -> None:
-    from lazarus.embedding import Embedder
-    from lazarus.indexer import Indexer
+    from lazarus.embedding import Embedder, RemoteModel
+    from lazarus.indexer import Indexer, extract_pending
+    from lazarus.llm import OpenAICompatClient
 
     files = collect(args.paths)
     if not files:
         sys.exit("nothing to index")
     work_dir = Path(settings.data_dir) / "parsed"
+    if args.gpu and not settings.runpod_key:
+        sys.exit("--gpu needs RUNPOD_KEY")
     if args.gpu:
-        # Parse every new PDF in one pod session, drop the pod, then index on this machine,
-        # so the GPU is not billed while embedding and graph extraction run.
+        # Parse every new PDF in one MinerU pod session; that pod is dropped before indexing.
         pending = [
             f
             for f in files
             if f.suffix.lower() == ".pdf" and ingestion.parse_cached(f, work_dir) is None
         ]
         if pending:
-            if not settings.runpod_key:
-                sys.exit("--gpu needs RUNPOD_KEY")
             with mineru_pod(RunPodClient(settings.runpod_key), settings) as url:
                 failures = ingestion.parse_pdfs_remote(
                     pending, url, work_dir, settings.mineru_backend
@@ -107,10 +116,30 @@ def cmd_index(settings: Settings, args: argparse.Namespace) -> None:
             for path, error in failures.items():
                 print(f"  parse failed: {path.name}: {error}")
 
-    embedder = Embedder(settings.embedding_model)
-    store = _store(settings, embedder)
     llm = None if args.no_llm else _llm(settings)
-    indexer = Indexer(settings, store, embedder, llm, extract=not args.no_graph)
+    if not args.gpu:
+        embedder = Embedder(settings.embedding_model)
+        store = _store(settings, embedder)
+        _index_files(Indexer(settings, store, embedder, llm, not args.no_graph), files, work_dir)
+    else:
+        # One vLLM pod serves the embedding model and the extraction LLM: embedding the
+        # corpus on this CPU would take hours, on the pod minutes. Queries are still embedded
+        # locally with the same model, so vectors share one space.
+        if settings.embedding_model != EMBED_MODEL:
+            sys.exit(f"--gpu embeds with {EMBED_MODEL}; the index uses {settings.embedding_model}")
+        with llm_pod(RunPodClient(settings.runpod_key), settings) as url:
+            embedder = Embedder(EMBED_MODEL, RemoteModel(port_url(url, EMBED_PORT), EMBED_MODEL))
+            store = _store(settings, embedder)
+            _index_files(Indexer(settings, store, embedder, llm, extract=False), files, work_dir)
+            if not (args.no_llm or args.no_graph):
+                report = extract_pending(store, OpenAICompatClient(url), LLM_MODEL, workers=32)
+                print(json.dumps(dataclasses.asdict(report)))
+        print(json.dumps(store.stats(), default=str))
+    if llm:
+        print(f"OpenRouter spend this run: ${llm.budget.spent_usd:.4f}")
+
+
+def _index_files(indexer, files: list[Path], work_dir: Path) -> None:
     for f in files:
         try:
             report = indexer.index(f, work_dir)
@@ -118,8 +147,6 @@ def cmd_index(settings: Settings, args: argparse.Namespace) -> None:
             print(json.dumps({"file": str(f), "error": f"{type(exc).__name__}: {exc}"}))
             continue
         print(json.dumps(dataclasses.asdict(report)))
-    if llm:
-        print(f"OpenRouter spend this run: ${llm.budget.spent_usd:.4f}")
 
 
 def cmd_extract(settings: Settings, args: argparse.Namespace) -> None:
@@ -196,7 +223,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--out", default="data/papers")
     p = sub.add_parser("index", help="index PDFs, Markdown or text files and folders")
     p.add_argument("paths", nargs="+")
-    p.add_argument("--gpu", action="store_true", help="parse PDFs on a temporary RunPod pod")
+    p.add_argument(
+        "--gpu",
+        action="store_true",
+        help="parse, embed and extract on temporary RunPod pods (each dropped after use)",
+    )
     p.add_argument("--no-llm", action="store_true", help="skip captioning and graph extraction")
     p.add_argument(
         "--no-graph", action="store_true", help="caption figures but leave the graph to `extract`"
