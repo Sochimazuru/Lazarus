@@ -155,3 +155,30 @@ def test_batch_remote_parse_reports_failures_and_continues(tmp_path, monkeypatch
     failures = ingestion.parse_pdfs_remote([good, bad], "http://pod:8000", tmp_path / "out")
     assert list(failures) == [bad] and "bad pdf" in failures[bad]
     assert ingestion.parse_cached(good, tmp_path / "out") is not None
+
+
+def test_captions_skip_tables_and_are_cached(tmp_path, llm, fake_openrouter):
+    (tmp_path / "images").mkdir()
+    for name in ("fig1.jpg", "tab1.jpg"):
+        (tmp_path / "images" / name).write_bytes(b"\xff\xd8\xff\x00")
+
+    class Cache(dict):
+        def cache_get(self, key):
+            return self.get(key)
+
+        def cache_set(self, key, value):
+            self[key] = value
+
+    cache = Cache()
+
+    def doc():
+        blocks = ingestion.blocks_from_content_list(json.loads(FIXTURE.read_text()), tmp_path)
+        return ingestion.ParsedDocument("d1", "paper.pdf", "t", blocks)
+
+    fake_openrouter.replies.append("Loss curve rises sharply after epoch 40.")
+    assert ingestion.caption_figures(doc(), llm, "openai/gpt-5.4-nano", 5, cache) == 1
+    assert len(fake_openrouter.requests) == 1  # the table image is not sent
+    again = doc()
+    assert ingestion.caption_figures(again, llm, "openai/gpt-5.4-nano", 5, cache) == 1
+    assert len(fake_openrouter.requests) == 1  # second run served from the cache
+    assert "Loss curve rises" in again.figures[0].text

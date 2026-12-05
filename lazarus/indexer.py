@@ -236,7 +236,11 @@ class Indexer:
         captioned = 0
         if self.llm and self.settings.caption_figures and doc.figures:
             captioned = ingestion.caption_figures(
-                doc, self.llm, self.settings.vision_model, self.settings.max_figures_per_doc
+                doc,
+                self.llm,
+                self.settings.vision_model,
+                self.settings.max_figures_per_doc,
+                cache=self.store,
             )
         chunks = chunk_blocks(doc.blocks, self.embedder)
         vectors = self.embedder.embed_documents([c.text for c in chunks])

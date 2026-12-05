@@ -17,6 +17,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Protocol
 
 import httpx
 
@@ -38,6 +39,12 @@ CAPTION_PROMPT = (
     "(divergence, plateau, gap to a target or baseline). Report only what is visible.\n"
     "Existing caption: {caption}"
 )
+
+
+class CaptionCache(Protocol):
+    def cache_get(self, key: str) -> object | None: ...
+
+    def cache_set(self, key: str, value: object) -> None: ...
 
 
 @dataclass
@@ -245,19 +252,33 @@ def parse_text(path: Path) -> ParsedDocument:
 
 
 def caption_figures(
-    doc: ParsedDocument, llm: OpenRouterClient, model: str, max_figures: int
+    doc: ParsedDocument,
+    llm: OpenRouterClient,
+    model: str,
+    max_figures: int,
+    cache: CaptionCache | None = None,
 ) -> int:
-    """Append a VLM description to each figure/table block. Returns how many were captioned.
+    """Append a VLM description to each figure. Returns how many were captioned.
 
-    Stops quietly when the spend budget is reached: the MinerU caption is kept as is.
+    Only images are sent: MinerU already turns tables into text. Descriptions are cached by
+    model + image bytes, so re-indexing never pays twice. Stops quietly when the spend
+    budget is reached: the MinerU caption is kept as is.
     """
     done = 0
-    for block in doc.figures[:max_figures]:
+    images = [b for b in doc.figures if b.kind == "image"]
+    for block in images[:max_figures]:
         path = block.image_path
         if path is None or not path.exists() or path.stat().st_size > MAX_IMAGE_BYTES:
             continue
+        raw = path.read_bytes()
+        key = hashlib.sha256(f"caption\n{model}\n{block.text}\n".encode() + raw).hexdigest()
+        cached = cache.cache_get(key) if cache is not None else None
+        if isinstance(cached, str):
+            block.text = f"{block.text}\n[Figure description] {cached}".strip()
+            done += 1
+            continue
         mime = IMAGE_MIME.get(path.suffix.lower(), "image/jpeg")
-        data = base64.b64encode(path.read_bytes()).decode()
+        data = base64.b64encode(raw).decode()
         messages = [
             {
                 "role": "user",
@@ -273,6 +294,8 @@ def caption_figures(
             log.warning("figure captioning stopped: %s", exc)
             break
         if description:
+            if cache is not None:
+                cache.cache_set(key, description)
             block.text = f"{block.text}\n[Figure description] {description}".strip()
             done += 1
     return done
