@@ -70,11 +70,12 @@ Install `.[parse]` to run MinerU locally. Without it, use `--gpu` to parse on a 
 ```bash
 lazarus fetch --limit 50                      # recent arXiv papers reporting failures (last 91 days)
 lazarus index paper.md notes/                 # files or folders, e.g. an Obsidian vault
-lazarus index --gpu data/papers               # parse, embed and extract on RunPod pods
+lazarus index --gpu --pods 2 data/papers      # parse, embed and extract on RunPod pods
 lazarus index --no-llm papers/                # vectors and keyword search only, no spend
 lazarus index --no-graph papers/              # captions now, knowledge graph later
 lazarus extract --gpu --workers 64            # graph for every chunk still pending (resumable)
 lazarus query "Why did SparseNet miss its ImageNet target?"
+lazarus snapshot "Why did X fail?"            # PNGs: vector map, graph, query on the map
 lazarus pods --cleanup                        # terminate any leftover lazarus- pods
 lazarus serve --port 8000                     # REST API
 ```
@@ -110,6 +111,26 @@ Result: 5,901 chunks, 22,196 entities, 19,531 relations (85% marked as stated by
 authors). 1,742 chunks, mostly large tables, are still pending extraction. A query costs
 about $0.002.
 
+## Web UI and pictures of the index
+
+`lazarus serve`, then open <http://localhost:8000/ui/> and enter the API key. The page:
+
+- answers questions with citations and lists the evidence it used;
+- plots every chunk on a **2-D map of the 1024-d embedding space** (UMAP, colour = paper),
+  places the query on that map as a star and draws lines to the chunks it retrieved;
+- shows the **knowledge graph**: entities shared by the most papers, or the entities and
+  relations behind the last answer (solid = stated by the authors, dashed = inferred);
+- uploads a PDF, Markdown file or URL into the index.
+
+The same views as PNG files (no LLM call):
+
+```bash
+lazarus snapshot "Why did trajectory replay fail to improve GSM8K accuracy?"
+# data/snapshots/vector_map.png, knowledge_graph.png, query_on_map.png, query_graph.png
+```
+
+Install the `viz` extra for these (`uv pip install -e ".[viz]"`).
+
 ## REST API
 
 Every request needs `X-API-Key: $LAZARUS_API_KEY`. OpenAPI docs are served at `/docs`.
@@ -128,7 +149,44 @@ curl -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
 
 curl -H "X-API-Key: $KEY" "localhost:8000/explore?topic=SparseNet"   # entities, edges, passages
 curl -H "X-API-Key: $KEY" localhost:8000/metrics                     # per-route latency
+curl -H "X-API-Key: $KEY" localhost:8000/viz/vectors                 # 2-D map of all chunks
+curl -H "X-API-Key: $KEY" "localhost:8000/viz/graph?limit=60"        # graph nodes and edges
+# POST /query with "map": true also returns the query's point on /viz/vectors
 ```
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /upload` | add a file or URL; indexing runs in the background |
+| `GET /status` | index size, spend, and a job's progress (`?job_id=`) |
+| `POST /query` | grounded answer, sources, confidence (`"map": true` adds the query's map point) |
+| `GET /explore` | entities, edges and passages about a topic |
+| `GET /viz/vectors` | every chunk on the 2-D map of the embedding space |
+| `GET /viz/graph` | knowledge-graph nodes and edges (`?chunk_ids=` for one answer) |
+| `GET /metrics` | per-route latency and error counts |
+| `/ui/` | the browser front end (static; it calls the endpoints above with the key) |
+
+## Using Lazarus from another machine
+
+The API is plain HTTPS + JSON with one shared key, so anything that can make HTTP requests
+can use it (curl, Python, a notebook, the web UI).
+
+1. **Share a running instance.** `lazarus serve --host 0.0.0.0` and put it behind HTTPS,
+   for example with a Cloudflare tunnel (`cloudflared tunnel --url http://localhost:8000`)
+   or Tailscale. Others open `https://<host>/ui/` or call the API with the key. The host
+   machine must stay on.
+2. **Host it.** `docker compose up -d` on a small VPS (4 GB RAM or more for the embedding
+   model), then restore this index with `pg_dump` / `pg_restore`, or rebuild it with
+   `lazarus index`.
+3. **Run your own copy on your own papers.** Clone the repo, fill in `.env`
+   (`OPENROUTER_KEY`, `RUNPOD_KEY`, `LAZARUS_API_KEY`), and run
+   `lazarus index --gpu path/to/your/papers`. Each person's files and spend stay in their
+   own instance.
+
+To add files to a shared instance, use `POST /upload` or the UI. PDFs uploaded that way
+are parsed on the server's CPU unless the image is built with `WITH_MINERU=true`, so large
+batches are better indexed with `lazarus index --gpu`. Every caller shares the server's
+OpenRouter budget (`LAZARUS_MAX_SPEND_USD` per process); when it is used up, queries return
+HTTP 402. Give each user their own instance or key if spend must be separated.
 
 ## Docker
 
