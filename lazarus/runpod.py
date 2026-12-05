@@ -175,10 +175,11 @@ def mineru_pod(
         url = f"https://{pod_id}-{PORT}.proxy.runpod.net"
         deadline = started + min(ready_timeout_s, max_min * 60)
         while True:
-            try:
-                if client.http.get(f"{url}/docs", timeout=10).status_code == 200:
+            try:  # /health is 200 + "healthy" only once mineru-api's task manager runs
+                health = client.http.get(f"{url}/health", timeout=10)
+                if health.status_code == 200 and health.json().get("status") == "healthy":
                     break
-            except httpx.HTTPError:
+            except (httpx.HTTPError, ValueError):
                 pass
             if time.monotonic() > deadline:
                 raise PodGuardError("MinerU pod did not become ready in time")

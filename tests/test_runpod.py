@@ -21,9 +21,11 @@ class FakeRunPod:
         self.deleted: list[str] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
-        if str(request.url).endswith("/docs"):
+        if str(request.url).endswith("/health"):
             self.ready_after -= 1
-            return httpx.Response(200 if self.ready_after <= 0 else 502)
+            if self.ready_after > 0:  # proxy answers before mineru-api is up
+                return httpx.Response(200, text="<html>starting</html>")
+            return httpx.Response(200, json={"status": "healthy"})
         body = json.loads(request.content)
         query, variables = body["query"], body.get("variables") or {}
         if "clientBalance" in query:
@@ -52,7 +54,7 @@ class FakeRunPod:
 
 @pytest.fixture
 def fake():
-    return FakeRunPod()
+    return FakeRunPod(ready_after=3)
 
 
 @pytest.fixture
