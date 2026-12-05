@@ -4,6 +4,7 @@ import subprocess
 from pathlib import Path
 
 import httpx
+import pytest
 
 from lazarus import ingestion
 
@@ -97,3 +98,15 @@ def test_caption_figures_stops_at_budget(tmp_path, llm, fake_openrouter):
     llm.budget.spent_usd = llm.budget.cap_usd
     assert ingestion.caption_figures(doc, llm, "openai/gpt-5.4-nano", max_figures=5) == 0
     assert fake_openrouter.requests == []
+
+
+def test_parse_pdf_local_reports_mineru_error(tmp_path, monkeypatch):
+    pdf = tmp_path / "paper.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+
+    def failing_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 1, "", "ModuleNotFoundError: No module named 'six'")
+
+    monkeypatch.setattr(ingestion.subprocess, "run", failing_run)
+    with pytest.raises(RuntimeError, match="No module named 'six'"):
+        ingestion.parse_pdf_local(pdf, tmp_path / "out")

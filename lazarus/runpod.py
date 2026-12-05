@@ -109,7 +109,7 @@ def pod_spec(name: str, max_minutes: float) -> dict:
     # The dead-man switch uses the pod-scoped key RunPod injects as RUNPOD_API_KEY.
     script = (
         f"(sleep {int(max_minutes * 60)}; runpodctl remove pod $RUNPOD_POD_ID) & "
-        'pip install -q "mineru[core]==3.4.5" && '
+        'pip install -q "mineru[core]==3.4.5" six && '
         f"MINERU_MODEL_SOURCE=huggingface mineru-api --host 0.0.0.0 --port {PORT}"
     )
     return {

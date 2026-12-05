@@ -120,7 +120,10 @@ def parse_pdf_local(path: Path, out_dir: Path, backend: str = "pipeline") -> Par
     out_dir.mkdir(parents=True, exist_ok=True)
     cmd = ["mineru", "-p", str(path), "-o", str(out_dir), "-b", backend]
     log.info("running %s", " ".join(cmd))
-    subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=3600)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "")[-1500:]
+        raise RuntimeError(f"mineru exited with {proc.returncode}:\n{tail}")
     matches = sorted(out_dir.rglob(f"{path.stem}_content_list.json"))
     if not matches:
         raise RuntimeError(f"MinerU produced no content_list for {path}")

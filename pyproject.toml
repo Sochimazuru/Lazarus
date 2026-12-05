@@ -22,7 +22,7 @@ dependencies = [
 
 [project.optional-dependencies]
 embed = ["sentence-transformers>=5.1"]
-parse = ["mineru[core]==3.4.5"]  # same version as the RunPod image
+parse = ["mineru[core]==3.4.5", "six"]  # same as the RunPod image; mineru 3.4.5 omits six
 raganything = ["raganything>=1.2"]
 dev = ["pytest>=8", "ruff>=0.8", "pgserver>=0.1.4"]
 
