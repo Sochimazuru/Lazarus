@@ -41,23 +41,46 @@ def test_parse_pdf_local_runs_mineru_cli(tmp_path, monkeypatch):
     assert doc.doc_id == ingestion.doc_id_for(pdf)
 
 
-def test_parse_pdf_remote_saves_images(tmp_path, monkeypatch):
+class FakeMinerUTasks:
+    """mineru-api task endpoints: submit, then 202 until the result is ready."""
+
+    def __init__(self, monkeypatch, results, pending_polls=2, fail=()):
+        self.results, self.pending_polls, self.fail = results, pending_polls, set(fail)
+        self.tasks: dict[str, tuple[str, int]] = {}
+        monkeypatch.setattr(ingestion.httpx, "post", self.post)
+        monkeypatch.setattr(ingestion.httpx, "get", self.get)
+        monkeypatch.setattr(ingestion.time, "sleep", lambda s: None)
+
+    def post(self, url, files, **kwargs):
+        assert url == "http://pod:8000/tasks"
+        name = files["files"][0]
+        task_id = f"t{len(self.tasks)}"
+        self.tasks[task_id] = (name, self.pending_polls)
+        return httpx.Response(202, json={"task_id": task_id}, request=httpx.Request("POST", url))
+
+    def get(self, url, **kwargs):
+        task_id = url.split("/tasks/")[1].split("/")[0]
+        name, left = self.tasks[task_id]
+        request = httpx.Request("GET", url)
+        if left:
+            self.tasks[task_id] = (name, left - 1)
+            return httpx.Response(202, json={"status": "processing"}, request=request)
+        if name in self.fail:
+            return httpx.Response(409, json={"error": "bad pdf"}, request=request)
+        stem = name.rsplit(".", 1)[0]
+        return httpx.Response(200, json={"results": {stem: self.results}}, request=request)
+
+
+def test_parse_pdf_remote_polls_task_and_saves_images(tmp_path, monkeypatch):
     pdf = tmp_path / "paper.pdf"
     pdf.write_bytes(b"%PDF-1.4 fake")
-    payload = {
-        "results": {
-            "paper": {
-                "content_list": FIXTURE.read_text(),
-                "images": {"fig1.jpg": "data:image/jpeg;base64,/9j/AA=="},
-            }
-        }
-    }
-
-    def fake_post(url, **kwargs):
-        assert url == "http://pod:8000/file_parse"
-        return httpx.Response(200, json=payload, request=httpx.Request("POST", url))
-
-    monkeypatch.setattr(ingestion.httpx, "post", fake_post)
+    FakeMinerUTasks(
+        monkeypatch,
+        {
+            "content_list": FIXTURE.read_text(),
+            "images": {"fig1.jpg": "data:image/jpeg;base64,/9j/AA=="},
+        },
+    )
     doc = ingestion.parse_pdf_remote(pdf, "http://pod:8000/", tmp_path)
     assert (tmp_path / "paper" / "images" / "fig1.jpg").read_bytes() == b"\xff\xd8\xff\x00"
     assert doc.figures[0].image_path.exists()
@@ -115,12 +138,7 @@ def test_parse_pdf_local_reports_mineru_error(tmp_path, monkeypatch):
 def test_remote_parse_is_cached_for_later_runs(tmp_path, monkeypatch):
     pdf = tmp_path / "paper.pdf"
     pdf.write_bytes(b"%PDF-1.4 fake")
-    payload = {"results": {"paper": {"content_list": FIXTURE.read_text(), "images": {}}}}
-
-    def fake_post(url, **kwargs):
-        return httpx.Response(200, json=payload, request=httpx.Request("POST", url))
-
-    monkeypatch.setattr(ingestion.httpx, "post", fake_post)
+    FakeMinerUTasks(monkeypatch, {"content_list": FIXTURE.read_text(), "images": {}})
     assert ingestion.parse_cached(pdf, tmp_path / "out") is None
     parsed = ingestion.parse_pdf_remote(pdf, "http://pod:8000", tmp_path / "out")
     cached = ingestion.parse_cached(pdf, tmp_path / "out")
@@ -131,14 +149,9 @@ def test_batch_remote_parse_reports_failures_and_continues(tmp_path, monkeypatch
     good, bad = tmp_path / "good.pdf", tmp_path / "bad.pdf"
     for p in (good, bad):
         p.write_bytes(b"%PDF-1.4 " + p.name.encode())
-    payload = {"results": {"good": {"content_list": FIXTURE.read_text(), "images": {}}}}
-
-    def fake_post(url, files, **kwargs):
-        if files["files"][0] == "bad.pdf":
-            return httpx.Response(500, request=httpx.Request("POST", url))
-        return httpx.Response(200, json=payload, request=httpx.Request("POST", url))
-
-    monkeypatch.setattr(ingestion.httpx, "post", fake_post)
+    FakeMinerUTasks(
+        monkeypatch, {"content_list": FIXTURE.read_text(), "images": {}}, fail={"bad.pdf"}
+    )
     failures = ingestion.parse_pdfs_remote([good, bad], "http://pod:8000", tmp_path / "out")
-    assert list(failures) == [bad] and "500" in failures[bad]
+    assert list(failures) == [bad] and "bad pdf" in failures[bad]
     assert ingestion.parse_cached(good, tmp_path / "out") is not None

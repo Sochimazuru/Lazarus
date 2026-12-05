@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -151,15 +152,24 @@ def parse_pdf_local(path: Path, out_dir: Path, backend: str = "pipeline") -> Par
 
 
 def parse_pdf_remote(
-    path: Path, api_url: str, out_dir: Path, backend: str = "pipeline", timeout: float = 1800
+    path: Path,
+    api_url: str,
+    out_dir: Path,
+    backend: str = "pipeline",
+    timeout: float = 1800,
+    poll_s: float = 3,
 ) -> ParsedDocument:
-    """Send a PDF to a ``mineru-api`` server (``POST /file_parse``); save its output.
+    """Parse a PDF on a ``mineru-api`` server via its task API; save the output.
 
+    The file is submitted to ``POST /tasks`` and the result polled from
+    ``GET /tasks/{id}/result``, because proxies in front of a pod (RunPod's included)
+    cut a single request after about 100 s, shorter than a long paper takes.
     The content_list and images land in ``out_dir/<stem>/``, where ``parse_cached`` finds them.
     """
+    base = api_url.rstrip("/")
     with path.open("rb") as fh:
         resp = httpx.post(
-            f"{api_url.rstrip('/')}/file_parse",
+            f"{base}/tasks",
             files={"files": (path.name, fh, "application/pdf")},
             data={
                 "backend": backend,
@@ -167,9 +177,21 @@ def parse_pdf_remote(
                 "return_images": "true",
                 "return_md": "false",
             },
-            timeout=timeout,
+            timeout=300,
         )
     resp.raise_for_status()
+    task_id = resp.json()["task_id"]
+    deadline = time.monotonic() + timeout
+    while True:
+        resp = httpx.get(f"{base}/tasks/{task_id}/result", timeout=300)
+        if resp.status_code == 409:
+            raise RuntimeError(f"MinerU task failed: {resp.json().get('error')}")
+        if resp.status_code != 202:
+            resp.raise_for_status()
+            break
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"MinerU task {task_id} not done after {timeout:.0f}s")
+        time.sleep(poll_s)
     results = resp.json()["results"]
     result = results.get(path.stem) or next(iter(results.values()))
     items = result["content_list"]
@@ -186,12 +208,12 @@ def parse_pdf_remote(
 
 
 def parse_pdfs_remote(
-    paths: list[Path], api_url: str, out_dir: Path, backend: str = "pipeline", workers: int = 3
+    paths: list[Path], api_url: str, out_dir: Path, backend: str = "pipeline", workers: int = 4
 ) -> dict[Path, str]:
     """Parse many PDFs on one ``mineru-api`` server, a few at a time.
 
     Returns the failures (path -> error); one bad PDF does not stop the batch.
-    ``workers`` matches mineru-api's default ``max_concurrent_requests`` of 3.
+    mineru-api runs 3 tasks at once by default; a fourth worker keeps an upload queued.
     """
     failures: dict[Path, str] = {}
     with ThreadPoolExecutor(workers) as pool:
