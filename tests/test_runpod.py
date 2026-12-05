@@ -19,8 +19,11 @@ class FakeRunPod:
         self.pods: dict[str, dict] = {}
         self.created: list[dict] = []
         self.deleted: list[str] = []
+        self.pod_log = "installing"
 
     def handler(self, request: httpx.Request) -> httpx.Response:
+        if "-8001." in str(request.url):
+            return httpx.Response(200, text=self.pod_log)
         if str(request.url).endswith("/health"):
             self.ready_after -= 1
             if self.ready_after > 0:  # proxy answers before mineru-api is up
@@ -121,10 +124,23 @@ def test_cleanup_removes_only_lazarus_pods(fake, client):
 
 def test_pod_pins_the_mineru_version_the_client_speaks():
     # Newer MinerU releases replaced /file_parse with an async /v1/tasks API.
-    assert '"mineru[core]==3.4.5"' in runpod.pod_spec("lazarus-x", 45)["dockerArgs"]
+    args = runpod.pod_spec("lazarus-x", 45)["dockerArgs"]
+    assert '"mineru[core]==3.4.5"' in args
+    # uv, not pip (pip's resolver backtracked for 10+ minutes), and a CUDA 12 torch build.
+    assert "uv pip install" in args and "torch==2.8.0" in args and "whl/cu126" in args
 
 
 def test_pod_serves_its_logs_and_installs_opencv_deps():
     spec = runpod.pod_spec("lazarus-x", 45)
     assert spec["ports"] == "8000/http,8001/http"
     assert "libgl1" in spec["dockerArgs"] and "/logs/setup.log" in spec["dockerArgs"]
+
+
+def test_broken_pod_is_dropped_as_soon_as_its_log_shows_it(fake, client, pod_settings, monkeypatch):
+    clock = iter(range(0, 10_000, 61))
+    monkeypatch.setattr(runpod.time, "monotonic", lambda: next(clock))
+    fake.ready_after = 10**6
+    fake.pod_log = "bash: line 1: mineru-api: command not found"
+    with pytest.raises(PodGuardError, match="failed to start"), mineru_pod(client, pod_settings):
+        pass
+    assert fake.pods == {} and fake.deleted == ["pod1"]

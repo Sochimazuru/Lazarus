@@ -39,7 +39,10 @@ GPU_TYPES = [
 ]
 IMAGE = "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04"
 PORT = 8000
+PACKAGES = '"mineru[core]==3.4.5" six torch==2.8.0 torchvision==0.23.0'
+TORCH_INDEX = "https://download.pytorch.org/whl/cu126"
 LOG_PORT = 8001  # the pod serves its setup and MinerU logs here, for debugging
+FATAL_LOG_SIGNS = ("mineru-api: command not found", "Traceback (most recent call last)")
 
 DEPLOY = """mutation Deploy($input: PodFindAndDeployOnDemandInput!) {
   podFindAndDeployOnDemand(input: $input) { id name costPerHr desiredStatus }
@@ -108,12 +111,17 @@ class RunPodClient:
 
 def pod_spec(name: str, max_minutes: float) -> dict:
     # The dead-man switch uses the pod-scoped key RunPod injects as RUNPOD_API_KEY.
-    # libgl1/libglib2.0 are needed by OpenCV, which MinerU imports.
+    # libgl1/libglib2.0 are needed by OpenCV, which MinerU imports. uv resolves MinerU's
+    # dependencies in seconds where pip backtracks for 10+ minutes; torch is pinned to a
+    # CUDA 12.6 build because PyPI's default wheel targets CUDA 13, which needs a newer
+    # driver than many community hosts have.
     script = (
         f"mkdir -p /logs; (python -m http.server {LOG_PORT} -d /logs >/dev/null 2>&1 &); "
         f"(sleep {int(max_minutes * 60)}; runpodctl remove pod $RUNPOD_POD_ID) & "
         "{ apt-get update -qq && apt-get install -y -qq libgl1 libglib2.0-0; "
-        'pip install "mineru[core]==3.4.5" six; } > /logs/setup.log 2>&1; '
+        f"pip install -q uv && uv pip install --system --break-system-packages {PACKAGES} "
+        f"--extra-index-url {TORCH_INDEX} --index-strategy unsafe-best-match; "
+        "} > /logs/setup.log 2>&1; "
         f"MINERU_MODEL_SOURCE=huggingface mineru-api --host 0.0.0.0 --port {PORT} "
         "> /logs/mineru.log 2>&1"
     )
@@ -192,6 +200,7 @@ def mineru_pod(
 
         url = f"https://{pod_id}-{PORT}.proxy.runpod.net"
         deadline = started + min(ready_timeout_s, max_min * 60)
+        last_log_check = started
         while True:
             try:  # /health is 200 + "healthy" only once mineru-api's task manager runs
                 health = client.http.get(f"{url}/health", timeout=10)
@@ -202,6 +211,11 @@ def mineru_pod(
             if time.monotonic() > deadline:
                 logs = pod_logs(client.http, pod_id)
                 raise PodGuardError(f"MinerU pod did not become ready in time\n{logs}")
+            if time.monotonic() - last_log_check > 60:  # stop paying for a pod that broke
+                last_log_check = time.monotonic()
+                logs = pod_logs(client.http, pod_id)
+                if any(sign in logs for sign in FATAL_LOG_SIGNS):
+                    raise PodGuardError(f"MinerU failed to start on the pod\n{logs}")
             time.sleep(poll_s)
         log.info("MinerU API ready at %s after %.0fs", url, time.monotonic() - started)
         yield url
