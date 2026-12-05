@@ -157,9 +157,15 @@ class OpenAICompatClient:
     http: httpx.Client = field(default_factory=lambda: httpx.Client(timeout=300))
     max_attempts: int = 3
     calls: int = 0
+    structured_output: bool = True  # vLLM can constrain replies to a JSON schema
 
     def chat(
-        self, model: str, messages: list[dict], max_tokens: int = 800, json_mode: bool = False
+        self,
+        model: str,
+        messages: list[dict],
+        max_tokens: int = 800,
+        json_mode: bool = False,
+        json_schema: dict | None = None,
     ) -> str:
         body: dict = {
             "model": model,
@@ -167,7 +173,12 @@ class OpenAICompatClient:
             "max_tokens": max_tokens,
             "temperature": 0,
         }
-        if json_mode:
+        if json_schema is not None:
+            body["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "graph", "schema": json_schema},
+            }
+        elif json_mode:
             body["response_format"] = {"type": "json_object"}
         url = f"{self.base_url.rstrip('/')}/v1/chat/completions"
         for attempt in range(1, self.max_attempts + 1):

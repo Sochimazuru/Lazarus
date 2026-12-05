@@ -58,6 +58,47 @@ class Relation:
     stated: bool
 
 
+MAX_ITEMS = 15
+MAX_INPUT_CHARS = 12_000  # keeps prompt + reply inside an 8k-token context
+
+# Output contract, enforced token by token by servers that support structured output
+# (vLLM): replies always parse, and the item caps make them end well within the budget.
+GRAPH_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "entities": {
+            "type": "array",
+            "maxItems": MAX_ITEMS,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "maxLength": 80},
+                    "type": {"type": "string", "enum": list(ENTITY_TYPES)},
+                    "description": {"type": "string", "maxLength": 160},
+                },
+                "required": ["name", "type", "description"],
+            },
+        },
+        "relations": {
+            "type": "array",
+            "maxItems": MAX_ITEMS,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "maxLength": 80},
+                    "relation": {"type": "string", "maxLength": 40},
+                    "target": {"type": "string", "maxLength": 80},
+                    "evidence": {"type": "string", "maxLength": 200},
+                    "stated": {"type": "boolean"},
+                },
+                "required": ["source", "relation", "target", "evidence", "stated"],
+            },
+        },
+    },
+    "required": ["entities", "relations"],
+}
+
+
 class ExtractionError(ValueError):
     """The model's reply was not a JSON object (often: cut off at the token limit)."""
 
@@ -118,9 +159,10 @@ def extract_graph(
     instead of being recorded as having no entities."""
     raw = llm.chat(
         model,
-        [{"role": "user", "content": build_prompt(text)}],
+        [{"role": "user", "content": build_prompt(text[:MAX_INPUT_CHARS])}],
         max_tokens=max_tokens,
         json_mode=True,
+        **({"json_schema": GRAPH_SCHEMA} if getattr(llm, "structured_output", False) else {}),
     )
     if _load_json(raw) is None:
         raise ExtractionError(f"reply is not a JSON object ({len(raw)} chars)")

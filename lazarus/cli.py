@@ -29,8 +29,8 @@ from lazarus.runpod import (
 )
 
 # Output budget for extraction on a pod: no per-token bill there, and dense chunks need more
-# than 1500 tokens of JSON (shorter limits cut replies off mid-object).
-POD_MAX_TOKENS = 2000
+# than 1500 tokens of JSON. With the schema caps a reply cannot exceed ~2800 tokens.
+POD_MAX_TOKENS = 3500
 # Parallel extraction calls on a pod. More makes each reply slower, and RunPod's proxy
 # cuts any request after ~100 s (HTTP 524).
 POD_WORKERS = 32

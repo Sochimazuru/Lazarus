@@ -67,3 +67,26 @@ def test_openai_compat_client_posts_to_v1_chat_completions():
     assert client.chat("m", [{"role": "user", "content": "hi"}], json_mode=True) == "{}"
     assert str(seen[0].url) == "http://pod:8000/v1/chat/completions"
     assert b'"json_object"' in seen[0].content and client.calls == 1
+
+
+def test_openai_compat_client_sends_a_json_schema_when_given():
+    import json
+
+    import httpx
+
+    from lazarus.extraction import GRAPH_SCHEMA, extract_graph
+    from lazarus.llm import OpenAICompatClient
+
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        reply = '{"entities": [], "relations": []}'
+        return httpx.Response(200, json={"choices": [{"message": {"content": reply}}]})
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    client = OpenAICompatClient("http://pod:8000", http)
+    assert extract_graph("x" * 20_000, client, "m") == ([], [])
+    fmt = seen[0]["response_format"]
+    assert fmt["type"] == "json_schema" and fmt["json_schema"]["schema"] == GRAPH_SCHEMA
+    assert len(seen[0]["messages"][0]["content"]) < 14_000  # long chunks are trimmed
