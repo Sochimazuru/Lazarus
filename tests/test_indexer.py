@@ -138,3 +138,28 @@ def test_extraction_stops_at_deadline_and_leaves_chunks_pending(
     report = extract_pending(store, llm, settings.llm_model, deadline=time.monotonic() - 1)
     assert "deadline" in report.stopped and report.chunks == 0
     assert len(store.pending_graph_chunks()) == pending and fake_openrouter.requests == []
+
+
+def test_bad_replies_stay_pending_and_empty_graphs_can_be_redone(
+    tmp_path, monkeypatch, dsn, settings, embedder, llm, fake_openrouter
+):
+    from lazarus.indexer import extract_pending
+
+    _fake_mineru(monkeypatch)
+    pdf = tmp_path / "paper.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    store = Store(dsn, embedder.model_name, embedder.dim)
+    Indexer(settings, store, embedder, llm, extract=False).index(pdf, tmp_path / "work")
+    n = len(store.pending_graph_chunks())
+
+    fake_openrouter.replies.extend(['{"entities": [{"name": "cut off'] * n)
+    report = extract_pending(store, llm, settings.llm_model)
+    assert report.failed == n and len(store.pending_graph_chunks()) == n
+
+    empty = '{"entities": [], "relations": []}'
+    fake_openrouter.replies.extend([empty] * n)
+    extract_pending(store, llm, settings.llm_model)
+    assert store.pending_graph_chunks() == []
+    assert store.reset_empty_graphs() == n  # cached empties dropped too
+    fake_openrouter.replies.extend([GRAPH] * n)
+    assert extract_pending(store, llm, settings.llm_model).relations > 0

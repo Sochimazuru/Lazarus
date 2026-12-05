@@ -55,23 +55,28 @@ class Relation:
     stated: bool
 
 
-def _load_json(raw: str) -> dict:
+class ExtractionError(ValueError):
+    """The model's reply was not a JSON object (often: cut off at the token limit)."""
+
+
+def _load_json(raw: str) -> dict | None:
     raw = raw.strip()
     fenced = re.search(r"```(?:json)?\s*(.*?)```", raw, re.S)
     if fenced:
         raw = fenced.group(1)
     start, end = raw.find("{"), raw.rfind("}")
     if start == -1 or end == -1:
-        return {}
+        return None
     try:
-        return json.loads(raw[start : end + 1])
+        data = json.loads(raw[start : end + 1])
     except json.JSONDecodeError:
-        log.warning("extraction returned invalid JSON")
-        return {}
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def parse_graph(raw: str) -> tuple[list[Entity], list[Relation]]:
-    data = _load_json(raw)
+    """Entities and relations from a reply; anything unparseable yields empty lists."""
+    data = _load_json(raw) or {}
     entities: dict[str, Entity] = {}
     for e in data.get("entities") or []:
         name = str(e.get("name", "")).strip()
@@ -104,9 +109,16 @@ def build_prompt(text: str) -> str:
 
 
 def extract_graph(
-    text: str, llm: OpenRouterClient, model: str
+    text: str, llm: OpenRouterClient, model: str, max_tokens: int = 1500
 ) -> tuple[list[Entity], list[Relation]]:
+    """Raises ``ExtractionError`` on a reply that is not JSON, so the chunk is retried later
+    instead of being recorded as having no entities."""
     raw = llm.chat(
-        model, [{"role": "user", "content": build_prompt(text)}], max_tokens=1500, json_mode=True
+        model,
+        [{"role": "user", "content": build_prompt(text)}],
+        max_tokens=max_tokens,
+        json_mode=True,
     )
+    if _load_json(raw) is None:
+        raise ExtractionError(f"reply is not a JSON object ({len(raw)} chars)")
     return parse_graph(raw)

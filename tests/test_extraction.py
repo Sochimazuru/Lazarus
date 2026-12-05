@@ -80,3 +80,13 @@ def test_parse_graph_normalises_and_closes_graph():
 
 def test_parse_graph_tolerates_garbage():
     assert parse_graph("not json") == ([], [])
+
+
+def test_extract_graph_rejects_cut_off_json(llm, fake_openrouter):
+    import pytest
+
+    from lazarus.extraction import ExtractionError, extract_graph
+
+    fake_openrouter.replies.append('{"entities": [{"name": "SparseNet", "type": "Mod')
+    with pytest.raises(ExtractionError):
+        extract_graph("SparseNet missed its target.", llm, "openai/gpt-5.4-nano")

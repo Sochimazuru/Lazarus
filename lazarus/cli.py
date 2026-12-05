@@ -26,6 +26,9 @@ from lazarus.runpod import (
     port_url,
 )
 
+# Output budget for extraction on a pod: no per-token bill there, and dense chunks need more
+# than 1500 tokens of JSON (shorter limits cut replies off mid-object).
+POD_MAX_TOKENS = 3000
 SKIP_DIRS = {".obsidian", ".git", ".trash", "node_modules"}
 
 
@@ -135,7 +138,12 @@ def cmd_index(settings: Settings, args: argparse.Namespace) -> None:
             _index_files(Indexer(settings, store, embedder, llm, extract=False), files, work_dir)
             if not (args.no_llm or args.no_graph):
                 report = extract_pending(
-                    store, OpenAICompatClient(url), LLM_MODEL, workers=64, deadline=deadline
+                    store,
+                    OpenAICompatClient(url),
+                    LLM_MODEL,
+                    workers=64,
+                    deadline=deadline,
+                    max_tokens=POD_MAX_TOKENS,
                 )
                 print(json.dumps(dataclasses.asdict(report)))
         print(json.dumps(store.stats(), default=str))
@@ -165,6 +173,8 @@ def cmd_extract(settings: Settings, args: argparse.Namespace) -> None:
     from lazarus.storage import Store
 
     store = Store.existing(settings.database_url)  # no embedding model needed here
+    if args.redo_empty:
+        print(f"re-queued {store.reset_empty_graphs()} chunks that had no relations")
     pending = len(store.pending_graph_chunks(limit=args.limit))
     print(f"{pending} chunks waiting for graph extraction")
     if not pending:
@@ -181,6 +191,7 @@ def cmd_extract(settings: Settings, args: argparse.Namespace) -> None:
                 args.workers,
                 args.limit,
                 deadline=deadline,
+                max_tokens=POD_MAX_TOKENS,
             )
     else:
         llm = _llm(settings)
@@ -251,6 +262,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--gpu", action="store_true", help=f"run {LLM_MODEL} on a temporary pod")
     p.add_argument("--workers", type=int, default=1, help="parallel LLM calls (64 for --gpu)")
     p.add_argument("--limit", type=int)
+    p.add_argument(
+        "--redo-empty",
+        action="store_true",
+        help="first re-queue chunks whose extraction produced no relations",
+    )
     p = sub.add_parser("query", help="ask why a project failed")
     p.add_argument("text")
     p.add_argument("-k", type=int, default=8)

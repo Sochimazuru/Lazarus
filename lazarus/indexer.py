@@ -15,7 +15,13 @@ import numpy as np
 from lazarus import ingestion
 from lazarus.config import Settings
 from lazarus.embedding import Embedder
-from lazarus.extraction import Entity, Relation, build_prompt, extract_graph
+from lazarus.extraction import (
+    Entity,
+    ExtractionError,
+    Relation,
+    build_prompt,
+    extract_graph,
+)
 from lazarus.ingestion import Block, ParsedDocument
 from lazarus.llm import BudgetExceededError, OpenAICompatClient, OpenRouterClient
 from lazarus.storage import Store
@@ -140,6 +146,7 @@ def extract_pending(
     limit: int | None = None,
     batch: int = 128,
     deadline: float | None = None,
+    max_tokens: int = 1500,
 ) -> ExtractReport:
     """Extract the graph for every chunk not done yet; resumable and cached.
 
@@ -173,7 +180,9 @@ def extract_pending(
                     store.add_graph(c.doc_id, c.id, *graph)
                 else:
                     todo.append((c, key))
-            futures = [pool.submit(extract_graph, c.content, llm, model) for c, _ in todo]
+            futures = [
+                pool.submit(extract_graph, c.content, llm, model, max_tokens) for c, _ in todo
+            ]
             for (chunk, key), future in zip(todo, futures, strict=True):
                 try:
                     entities, relations = future.result()
@@ -269,6 +278,10 @@ class Indexer:
             except BudgetExceededError as exc:
                 log.warning("graph extraction stopped, chunks stay searchable: %s", exc)
                 budget_left = False
+                skipped += 1
+                continue
+            except ExtractionError as exc:  # chunk stays pending for `lazarus extract`
+                log.warning("graph extraction failed for one chunk: %s", exc)
                 skipped += 1
                 continue
             self.store.add_graph(doc.doc_id, chunk_id, entities, relations)
