@@ -48,7 +48,7 @@ class Settings:
             embedding_model=os.getenv("LAZARUS_EMBEDDING_MODEL", "Qwen/Qwen3-Embedding-0.6B"),
             max_spend_usd=_float("LAZARUS_MAX_SPEND_USD", 0.50),
             min_credit_usd=_float("LAZARUS_MIN_CREDIT_USD", 0.50),
-            runpod_max_usd_per_hr=_float("LAZARUS_RUNPOD_MAX_USD_PER_HR", 0.60),
+            runpod_max_usd_per_hr=_float("LAZARUS_RUNPOD_MAX_USD_PER_HR", 0.40),
             runpod_max_minutes=_float("LAZARUS_RUNPOD_MAX_MINUTES", 45),
             runpod_min_balance_usd=_float("LAZARUS_RUNPOD_MIN_BALANCE_USD", 1.0),
             caption_figures=os.getenv("LAZARUS_CAPTION_FIGURES", "true").lower() == "true",

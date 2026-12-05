@@ -1,0 +1,204 @@
+"""Ephemeral RunPod GPU pods for MinerU parsing, with spend guardrails.
+
+A pod exists only inside ``mineru_pod()``. Guardrails, in order:
+1. refuse to start unless the account balance covers the worst case (hourly cap x time
+   cap) and still leaves ``runpod_min_balance_usd``;
+2. only GPU types from ``GPU_TYPES``, and delete the pod at once if its price is over the cap;
+3. a dead-man switch inside the pod removes it after the time cap, even if this process dies;
+4. ``finally`` always deletes the pod and confirms it is gone (SIGTERM is turned into an
+   exception so this still runs);
+5. ``lazarus pods --cleanup`` removes any leftover ``lazarus-`` pod.
+"""
+
+from __future__ import annotations
+
+import logging
+import secrets
+import signal
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+
+import httpx
+
+from lazarus.config import Settings
+
+log = logging.getLogger(__name__)
+
+GRAPHQL = "https://api.runpod.io/graphql"
+POD_PREFIX = "lazarus-"
+# Cheapest 16 GB+ cards (Dec 2026 community prices $0.16-0.22/hr), tried in this order.
+GPU_TYPES = [
+    "NVIDIA RTX A5000",
+    "NVIDIA RTX A4000",
+    "NVIDIA RTX A4500",
+    "NVIDIA RTX 4000 Ada Generation",
+    "NVIDIA GeForce RTX 3090",
+]
+IMAGE = "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04"
+PORT = 8000
+
+DEPLOY = """mutation Deploy($input: PodFindAndDeployOnDemandInput!) {
+  podFindAndDeployOnDemand(input: $input) { id name costPerHr desiredStatus }
+}"""
+TERMINATE = "mutation Terminate($id: String!) { podTerminate(input: {podId: $id}) }"
+PODS = "query { myself { pods { id name desiredStatus costPerHr } } }"
+BALANCE = "query { myself { clientBalance } }"
+
+
+class PodGuardError(RuntimeError):
+    pass
+
+
+class NoCapacityError(RuntimeError):
+    pass
+
+
+@dataclass
+class RunPodClient:
+    """Minimal RunPod GraphQL client: balance, list, deploy and terminate pods."""
+
+    api_key: str
+    http: httpx.Client = field(default_factory=lambda: httpx.Client(timeout=60))
+
+    def _gql(self, query: str, variables: dict | None = None) -> dict:
+        resp = self.http.post(
+            GRAPHQL,
+            headers={"Authorization": f"Bearer {self.api_key}"},
+            json={"query": query, "variables": variables or {}},
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        if body.get("errors"):
+            raise RuntimeError("; ".join(e.get("message", "?") for e in body["errors"]))
+        return body["data"]
+
+    def balance(self) -> float:
+        return float(self._gql(BALANCE)["myself"]["clientBalance"])
+
+    def list_pods(self) -> list[dict]:
+        return self._gql(PODS)["myself"]["pods"] or []
+
+    def create_pod(self, spec: dict) -> dict:
+        """Deploy on the first GPU type in ``GPU_TYPES`` that has capacity."""
+        errors = []
+        for gpu in GPU_TYPES:
+            try:
+                pod = self._gql(DEPLOY, {"input": {**spec, "gpuTypeId": gpu}})
+            except RuntimeError as exc:
+                errors.append(f"{gpu}: {exc}")
+                continue
+            if pod["podFindAndDeployOnDemand"]:
+                return pod["podFindAndDeployOnDemand"]
+        raise NoCapacityError("no GPU capacity: " + " | ".join(errors))
+
+    def delete_pod(self, pod_id: str) -> None:
+        try:
+            self._gql(TERMINATE, {"id": pod_id})
+        except RuntimeError as exc:
+            if "not found" not in str(exc):  # already gone counts as terminated
+                raise
+
+    def pod_exists(self, pod_id: str) -> bool:
+        return any(p.get("id") == pod_id for p in self.list_pods())
+
+
+def pod_spec(name: str, max_minutes: float) -> dict:
+    # The dead-man switch uses the pod-scoped key RunPod injects as RUNPOD_API_KEY.
+    script = (
+        f"(sleep {int(max_minutes * 60)}; runpodctl remove pod $RUNPOD_POD_ID) & "
+        'pip install -q -U "mineru[core]" && '
+        f"MINERU_MODEL_SOURCE=huggingface mineru-api --host 0.0.0.0 --port {PORT}"
+    )
+    return {
+        "name": name,
+        "imageName": IMAGE,
+        "cloudType": "COMMUNITY",
+        "gpuCount": 1,
+        "containerDiskInGb": 40,
+        "volumeInGb": 0,
+        "ports": f"{PORT}/http",
+        "startSsh": False,
+        "dockerArgs": f"bash -lc '{script}'",
+    }
+
+
+def teardown(client: RunPodClient, pod_id: str, attempts: int = 5) -> None:
+    for attempt in range(1, attempts + 1):
+        try:
+            client.delete_pod(pod_id)
+            if not client.pod_exists(pod_id):
+                log.info("pod %s terminated", pod_id)
+                return
+        except (httpx.HTTPError, RuntimeError) as exc:
+            log.warning("delete pod %s failed (%s), attempt %d", pod_id, exc, attempt)
+        time.sleep(2 * attempt)
+    log.error("POD %s MAY STILL BE RUNNING: run `lazarus pods --cleanup` now", pod_id)
+
+
+def _raise_on_sigterm(signum, frame):  # noqa: ARG001
+    raise KeyboardInterrupt("SIGTERM")
+
+
+@contextmanager
+def mineru_pod(
+    client: RunPodClient,
+    settings: Settings,
+    ready_timeout_s: float = 1200,
+    poll_s: float = 10,
+) -> Iterator[str]:
+    """Start a MinerU API pod, yield its base URL, and always terminate it afterwards."""
+    cap_hr, max_min = settings.runpod_max_usd_per_hr, settings.runpod_max_minutes
+    worst_case = cap_hr * max_min / 60
+    balance = client.balance()
+    if balance - worst_case < settings.runpod_min_balance_usd:
+        raise PodGuardError(
+            f"RunPod balance ${balance:.2f} cannot cover the worst case ${worst_case:.2f} "
+            f"and keep ${settings.runpod_min_balance_usd:.2f} in reserve"
+        )
+
+    on_main = threading.current_thread() is threading.main_thread()
+    previous = signal.signal(signal.SIGTERM, _raise_on_sigterm) if on_main else None
+    pod_id = None
+    started = time.monotonic()
+    cost_hr = cap_hr
+    try:
+        pod = client.create_pod(pod_spec(POD_PREFIX + secrets.token_hex(3), max_min))
+        pod_id = pod["id"]
+        cost_hr = float(pod.get("costPerHr") or cap_hr)
+        log.info("pod %s created at $%.3f/hr (cap $%.2f)", pod_id, cost_hr, cap_hr)
+        if cost_hr > cap_hr:
+            raise PodGuardError(f"pod price ${cost_hr:.3f}/hr is over the ${cap_hr:.2f} cap")
+
+        url = f"https://{pod_id}-{PORT}.proxy.runpod.net"
+        deadline = started + min(ready_timeout_s, max_min * 60)
+        while True:
+            try:
+                if client.http.get(f"{url}/docs", timeout=10).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                pass
+            if time.monotonic() > deadline:
+                raise PodGuardError("MinerU pod did not become ready in time")
+            time.sleep(poll_s)
+        log.info("MinerU API ready at %s after %.0fs", url, time.monotonic() - started)
+        yield url
+    finally:
+        if pod_id:
+            teardown(client, pod_id)
+            hours = (time.monotonic() - started) / 3600
+            log.info("pod %s ran %.1f min, about $%.3f", pod_id, hours * 60, hours * cost_hr)
+        if on_main:
+            signal.signal(signal.SIGTERM, previous)
+
+
+def cleanup_pods(client: RunPodClient) -> list[str]:
+    """Terminate every pod whose name starts with ``lazarus-``."""
+    removed = []
+    for pod in client.list_pods():
+        if str(pod.get("name", "")).startswith(POD_PREFIX):
+            teardown(client, pod["id"])
+            removed.append(pod["id"])
+    return removed
