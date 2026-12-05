@@ -1,0 +1,32 @@
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: lazarus
+      POSTGRES_PASSWORD: lazarus
+      POSTGRES_DB: lazarus
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lazarus"]
+      interval: 5s
+      retries: 20
+
+  app:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://lazarus:lazarus@db:5432/lazarus
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - appdata:/data
+      - hfcache:/cache
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  appdata:
+  hfcache:

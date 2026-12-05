@@ -1,0 +1,9 @@
+.env
+.venv
+.git
+data
+output
+rag_storage
+tests
+**/__pycache__
+deep-research-report.md
