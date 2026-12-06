@@ -7,7 +7,7 @@ and answers questions with evidence and `[DocID:Page]` citations.
 
 ![Lazarus answering a question: cited answer, the vector map zooming to the answering paper, and the knowledge graph behind the answer](docs/media/lazarus_demo.gif)
 
-[Demo as MP4](docs/media/lazarus_demo.mp4) · [Use it from your AI agent](#use-it-from-ai-agents) ·
+[Demo video (MP4, 1080p, 30 fps)](docs/media/lazarus_demo.mp4) · [Use it from your AI agent](#use-it-from-ai-agents) ·
 [Evaluation](#evaluation)
 
 ```mermaid
