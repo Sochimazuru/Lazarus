@@ -25,11 +25,13 @@ embed = ["sentence-transformers>=5.1"]
 parse = ["mineru[core]==3.4.5", "six"]  # same as the RunPod image; mineru 3.4.5 omits six
 raganything = ["raganything>=1.2"]
 viz = ["matplotlib>=3.8", "networkx>=3.2", "umap-learn>=0.5"]
+mcp = ["mcp>=2.3,<3"]   # lazarus-mcp: tools for AI agents
 localdb = ["pgserver>=0.1.4"]   # Postgres + pgvector without Docker (lazarus db)
 dev = ["pytest>=8", "ruff>=0.8", "pgserver>=0.1.4"]
 
 [project.scripts]
 lazarus = "lazarus.cli:main"
+lazarus-mcp = "lazarus.mcp_server:main"
 
 [tool.ruff]
 line-length = 100

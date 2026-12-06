@@ -1,0 +1,23 @@
+{
+  "name": "lazarus",
+  "version": "0.1.0",
+  "description": "Ask why ML projects and experiments missed their targets: cited answers, passage search and a failure knowledge graph over research papers, from a Lazarus server.",
+  "author": {
+    "name": "Sochimazuru",
+    "url": "https://github.com/Sochimazuru"
+  },
+  "homepage": "https://github.com/Sochimazuru/Lazarus",
+  "repository": "https://github.com/Sochimazuru/Lazarus",
+  "license": "MIT",
+  "keywords": ["rag", "research", "machine-learning", "knowledge-graph", "negative-results", "mcp"],
+  "mcpServers": {
+    "lazarus": {
+      "command": "uv",
+      "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}", "--extra", "mcp", "lazarus-mcp"],
+      "env": {
+        "LAZARUS_API_URL": "${LAZARUS_API_URL:-http://localhost:8000}",
+        "LAZARUS_API_KEY": "${LAZARUS_API_KEY}"
+      }
+    }
+  }
+}

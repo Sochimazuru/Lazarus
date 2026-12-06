@@ -151,6 +151,11 @@ def test_ui_is_public_and_viz_endpoints_need_the_key(client, fake_openrouter):
     ).json()
     assert set(body["map_point"]) == {"x", "y"} and body["chunk_ids"]
 
+    found = client.get("/search", params={"q": "SparseNet target", "k": 3}, headers=HEADERS)
+    assert found.status_code == 200 and found.json()["passages"]
+    assert {"citation", "page", "text", "paper"} <= set(found.json()["passages"][0])
+    assert client.get("/search", params={"q": "x"}, headers=HEADERS).status_code == 400
+
     graph = client.get("/viz/graph", headers=HEADERS).json()
     assert {"nodes", "edges"} <= set(graph)
 

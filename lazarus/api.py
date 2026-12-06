@@ -29,7 +29,7 @@ from fastapi.security import APIKeyHeader
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from lazarus.answer import compose_answer, with_papers
+from lazarus.answer import compose_answer, tag, with_papers
 from lazarus.config import Settings
 from lazarus.embedding import Embedder
 from lazarus.humanize import humanize
@@ -238,6 +238,35 @@ def create_app(
         ids = [int(i) for i in chunk_ids.split(",") if i.strip()] if chunk_ids else None
         return graph_view(store, ids, min(limit, 300), min(expand, 200))
 
+    @app.get("/search")
+    def search(q: str, k: int = 8) -> dict:
+        """Hybrid retrieval without an LLM: the passages, their papers, and graph facts.
+        For agents that read the evidence and write their own answer."""
+        if len(q.strip()) < 3:
+            raise HTTPException(400, "q must be at least 3 characters")
+        result = retrieve(store, embedder, q, max(1, min(k, 20)))
+        meta = store.documents_meta({e.chunk.doc_id for e in result.evidence})
+        return {
+            "query": q,
+            "passages": [
+                {
+                    "citation": tag(e),
+                    "page": e.chunk.page,
+                    "modality": e.chunk.modality,
+                    "methods": e.methods,
+                    "score": round(e.score, 4),
+                    "text": e.chunk.content[:2000],
+                    "paper": meta.get(e.chunk.doc_id, {}),
+                }
+                for e in result.evidence
+            ],
+            "relations": [
+                {"source": t.source, "relation": t.relation, "target": t.target, "stated": t.stated}
+                for t in result.triples[:40]
+            ],
+            "retrieval_seconds": result.seconds,
+        }
+
     @app.get("/explore")
     def explore(topic: str, limit: int = 10) -> dict:
         entities = []
@@ -252,9 +281,17 @@ def create_app(
             entities.append({"name": name, "type": row[0], "description": row[1], "edges": edges})
         chunk_ids = [h.chunk_id for h in keyword_search(store, topic, limit)]
         chunks = store.chunks(chunk_ids)
+        found = [chunks[i] for i in chunk_ids]
+        meta = store.documents_meta({c.doc_id for c in found})
         passages = [
-            {"doc_id": c.doc_id, "page": c.page, "modality": c.modality, "snippet": c.content[:300]}
-            for c in (chunks[i] for i in chunk_ids)
+            {
+                "doc_id": c.doc_id,
+                "page": c.page,
+                "modality": c.modality,
+                "snippet": c.content[:300],
+                "paper": meta.get(c.doc_id, {}),
+            }
+            for c in found
         ]
         return {"topic": topic, "entities": entities, "passages": passages}
 

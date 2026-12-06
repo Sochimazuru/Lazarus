@@ -7,6 +7,9 @@ and answers questions with evidence and `[DocID:Page]` citations.
 
 ![Lazarus answering a question: cited answer, the vector map zooming to the answering paper, and the knowledge graph behind the answer](docs/media/lazarus_demo.gif)
 
+[Demo as MP4](docs/media/lazarus_demo.mp4) · [Use it from your AI agent](#use-it-from-ai-agents) ·
+[Evaluation](#evaluation)
+
 ```mermaid
 flowchart LR
     A[PDF / Markdown / URL] --> B[MinerU parse<br/>local or RunPod GPU]
@@ -119,7 +122,8 @@ lazarus query "Why did SparseNet miss its ImageNet target?"
 lazarus enrich                                # paper titles, authors and links from arXiv
 lazarus snapshot "Why did X fail?"            # PNGs: vector map, graph, query on the map
 lazarus pods --cleanup                        # terminate any leftover lazarus- pods
-lazarus serve --port 8000                     # REST API
+lazarus serve --port 8000                     # REST API and web UI
+lazarus-mcp                                   # MCP server for AI agents (see below)
 ```
 
 `fetch` searches arXiv (cs.LG, cs.CL, cs.CV, cs.AI, stat.ML) for strong failure phrases
@@ -264,11 +268,85 @@ curl -H "X-API-Key: $KEY" "localhost:8000/viz/graph?limit=60"        # graph nod
 | `POST /upload` | add a file or URL; indexing runs in the background |
 | `GET /status` | index size, spend, and a job's progress (`?job_id=`) |
 | `POST /query` | grounded answer, sources, confidence (`"map": true` adds the query's map point) |
+| `GET /search` | top passages with their papers and graph facts, no LLM call |
 | `GET /explore` | entities, edges and passages about a topic |
 | `GET /viz/vectors` | every chunk on the 2-D map of the embedding space |
 | `GET /viz/graph` | knowledge-graph nodes and edges (`?chunk_ids=` for one answer) |
 | `GET /metrics` | per-route latency and error counts |
 | `/ui/` | the browser front end (static; it calls the endpoints above with the key) |
+
+## Use it from AI agents
+
+Lazarus ships an **MCP server** (`lazarus-mcp`) and a **Claude Code plugin** with a skill,
+so an agent can search the papers and cite them itself. The MCP server is a thin client for
+a running Lazarus API: start one first (`lazarus serve`, with an index built), and give the
+agent its URL and key. It needs [uv](https://docs.astral.sh/uv/) on the PATH.
+
+| Tool | What it does | Cost |
+|---|---|---|
+| `search_papers(query, k)` | top passages with paper title, authors, year, arXiv link and page, plus related graph facts | free |
+| `ask_why(question, k)` | grounded answer with confidence and cited sources | ~$0.002 |
+| `explore_topic(topic)` | entities and relations about a topic, stated vs inferred | free |
+| `index_status(job_id?)` | index size; progress of an upload | free |
+| `add_paper(url_or_path)` | index a paper from a URL or a local file | parsing on the server |
+
+**Claude Code plugin** (skill + MCP server):
+
+```bash
+export LAZARUS_API_URL=http://localhost:8000      # where `lazarus serve` runs
+export LAZARUS_API_KEY=your-lazarus-api-key       # the key that server uses
+claude plugin marketplace add Sochimazuru/Lazarus
+claude plugin install lazarus@lazarus
+```
+
+Or inside Claude Code: `/plugin install lazarus --marketplace Sochimazuru/Lazarus`. Then ask,
+for example, *"Why do mobile GUI agents fail to generalize to new apps?"*: the skill searches
+Lazarus and answers with citations such as (Tran et al., 2026, p. 6).
+
+**Claude Code, MCP server only:**
+
+```bash
+git clone https://github.com/Sochimazuru/Lazarus ~/Lazarus
+claude mcp add lazarus \
+  -e LAZARUS_API_URL=http://localhost:8000 -e LAZARUS_API_KEY=your-lazarus-api-key \
+  -- uv run --directory ~/Lazarus --extra mcp lazarus-mcp
+```
+
+**Skill only** (Claude Code; the skill can also fall back to the CLI and REST API):
+
+```bash
+mkdir -p ~/.claude/skills && cp -r ~/Lazarus/skills/lazarus ~/.claude/skills/
+```
+
+**Claude Desktop, Cursor, Windsurf, Gemini CLI** and other MCP clients use the same entry
+(`claude_desktop_config.json`, `~/.cursor/mcp.json`, `~/.gemini/settings.json`, ...):
+
+```json
+{
+  "mcpServers": {
+    "lazarus": {
+      "command": "uv",
+      "args": ["run", "--directory", "/path/to/Lazarus", "--extra", "mcp", "lazarus-mcp"],
+      "env": {
+        "LAZARUS_API_URL": "http://localhost:8000",
+        "LAZARUS_API_KEY": "your-lazarus-api-key"
+      }
+    }
+  }
+}
+```
+
+**Codex CLI** (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.lazarus]
+command = "uv"
+args = ["run", "--directory", "/path/to/Lazarus", "--extra", "mcp", "lazarus-mcp"]
+env = { LAZARUS_API_URL = "http://localhost:8000", LAZARUS_API_KEY = "your-lazarus-api-key" }
+```
+
+Agents without MCP can call the REST API directly: `GET /search?q=...` returns the same
+passages as `search_papers`, with header `X-API-Key`.
 
 ## Using Lazarus from another machine
 

@@ -1,0 +1,20 @@
+{
+  "name": "lazarus",
+  "owner": {
+    "name": "Sochimazuru",
+    "url": "https://github.com/Sochimazuru"
+  },
+  "metadata": {
+    "description": "Lazarus: multimodal RAG that explains why ML projects missed their targets."
+  },
+  "plugins": [
+    {
+      "name": "lazarus",
+      "source": "./",
+      "description": "Cited answers, passage search and a failure knowledge graph over ML research papers, via the Lazarus MCP server.",
+      "version": "0.1.0",
+      "license": "MIT",
+      "keywords": ["rag", "research", "machine-learning", "knowledge-graph", "mcp"]
+    }
+  ]
+}
