@@ -30,7 +30,7 @@ flowchart LR
 | Embed | `embedding.py` | One open model for chunking, indexing and queries; the database pins the model name and dimension |
 | Graph | `extraction.py` | Typed entities and relations, each flagged *stated* by the authors or *inferred* |
 | Store | `storage.py` | PostgreSQL: pgvector (HNSW, cosine), generated `tsvector`, entity and relation tables, jobs, LLM cache |
-| Retrieve | `retrieval.py` | Weighted reciprocal rank fusion: vector 0.50, keyword 0.35, graph 0.15 |
+| Retrieve | `retrieval.py` | Weighted reciprocal rank fusion: vector 0.60, keyword 0.30, graph 0.15, k=10 (tuned with `lazarus eval`) |
 | Answer | `answer.py` | Evidence-only prompt; citations not in the retrieved evidence are removed; heuristic confidence |
 | Style | `humanize.py` | Rule-based British-English pass; numbers and citations are never changed |
 
