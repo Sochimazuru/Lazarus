@@ -116,6 +116,7 @@ lazarus index --no-llm papers/                # vectors and keyword search only,
 lazarus index --no-graph papers/              # captions now, knowledge graph later
 lazarus extract --gpu --workers 64            # graph for every chunk still pending (resumable)
 lazarus query "Why did SparseNet miss its ImageNet target?"
+lazarus enrich                                # paper titles, authors and links from arXiv
 lazarus snapshot "Why did X fail?"            # PNGs: vector map, graph, query on the map
 lazarus pods --cleanup                        # terminate any leftover lazarus- pods
 lazarus serve --port 8000                     # REST API
@@ -162,8 +163,9 @@ machine that builds them (`data/` is not committed); each paper keeps its own li
 
 `lazarus serve`, then open <http://localhost:8000/ui/> and enter the API key. The page:
 
-- answers questions with citations and lists the evidence it used, with how each passage
-  was found (vector, keyword, graph);
+- answers questions with citations that name the paper (e.g. *Tran et al., 2026, p. 6*;
+  hover for the full title and authors, click for the paper) and lists each source with
+  its title, authors, year, page and how it was found (vector, keyword, graph);
 - plots every chunk on a **2-D map of the 1024-d embedding space** (UMAP, colour = paper),
   then glides into the cluster of the paper that answers, rings the retrieved chunks and
   labels the cluster;
@@ -247,7 +249,8 @@ curl -H "X-API-Key: $KEY" "localhost:8000/status?job_id=3f2a9c1b7e44"
 
 curl -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
      -d '{"query": "Why did SparseNet miss its target?"}' localhost:8000/query
-# -> {"answer": "... [9c1e04ab:3]", "confidence": 0.8, "sources": [...], ...}
+# -> {"answer": "... [9c1e04ab:3]", "confidence": 0.8, "sources": [{"citation": "[9c1e04ab:3]",
+#      "page": 3, "paper": {"title": ..., "authors": [...], "year": "2026", "url": ...}}, ...]}
 
 curl -H "X-API-Key: $KEY" "localhost:8000/explore?topic=SparseNet"   # entities, edges, passages
 curl -H "X-API-Key: $KEY" localhost:8000/metrics                     # per-route latency

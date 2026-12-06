@@ -29,7 +29,7 @@ from fastapi.security import APIKeyHeader
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from lazarus.answer import compose_answer
+from lazarus.answer import compose_answer, with_papers
 from lazarus.config import Settings
 from lazarus.embedding import Embedder
 from lazarus.humanize import humanize
@@ -189,7 +189,9 @@ def create_app(
             "query": req.query,
             "answer": humanize(answer.text),
             "confidence": answer.confidence,
-            "sources": answer.sources,
+            "sources": with_papers(
+                answer.sources, store.documents_meta({src["doc_id"] for src in answer.sources})
+            ),
             "retrieval_seconds": result.seconds,
             "model": settings.answer_model,
             "chunk_ids": [e.chunk.id for e in result.evidence],

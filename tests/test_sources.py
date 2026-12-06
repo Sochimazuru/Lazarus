@@ -12,6 +12,8 @@ FEED = """<?xml version="1.0" encoding="UTF-8"?>
       Trajectory Replay</title>
     <summary>We failed to reproduce the reported gains; the method does not generalize.</summary>
     <published>2026-09-30T10:00:00Z</published>
+    <author><name>Miaobo  Hu</name></author>
+    <author><name>Shuhao Hu</name></author>
     <link href="https://arxiv.org/pdf/2610.00385v2" rel="related" title="pdf"/>
   </entry>
   <entry>
@@ -52,3 +54,23 @@ def test_search_ranks_by_score_and_download_skips_non_pdfs(tmp_path):
     paths = sources.download(papers, tmp_path, http=http, pause_s=0)
     assert [p.name for p in paths] == ["2610.00385.pdf"]
     assert len((tmp_path / "manifest.jsonl").read_text().splitlines()) == 1
+
+
+def test_authors_and_arxiv_ids():
+    papers = sources.parse_feed(FEED)
+    assert papers[0].authors == ["Miaobo Hu", "Shuhao Hu"] and papers[1].authors == []
+    assert sources.arxiv_id_from_path("data/papers/2610.00385.pdf") == "2610.00385"
+    assert sources.arxiv_id_from_path("data/papers/2610.00385v2.pdf") == "2610.00385"
+    assert sources.arxiv_id_from_path("/tmp/imagenetv2_p6.pdf") is None
+
+
+def test_fetch_metadata_by_id():
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.params["id_list"])
+        return httpx.Response(200, text=FEED)
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    found = sources.fetch_metadata(["2610.00385", "2611.00001"], http=http, pause_s=0)
+    assert seen == ["2610.00385,2611.00001"] and found["2610.00385"].authors[0] == "Miaobo Hu"

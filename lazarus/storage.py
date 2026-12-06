@@ -42,6 +42,9 @@ CREATE TABLE IF NOT EXISTS chunks (
     tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', content)) STORED
 );
 ALTER TABLE chunks ADD COLUMN IF NOT EXISTS graph_done boolean NOT NULL DEFAULT false;
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS authors text NOT NULL DEFAULT '';
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS url text NOT NULL DEFAULT '';
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS published text NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS chunks_embedding_idx ON chunks
     USING hnsw (embedding vector_cosine_ops);
 CREATE INDEX IF NOT EXISTS chunks_tsv_idx ON chunks USING gin (tsv);
@@ -74,6 +77,21 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE TABLE IF NOT EXISTS llm_cache (key text PRIMARY KEY, value text NOT NULL);
 """
+
+
+def paper_meta(title: str, authors: str, url: str, published: str) -> dict:
+    """Citation fields: e.g. label "Tran et al., 2026" for a paper with several authors."""
+    names = [a for a in (authors or "").split("; ") if a]
+    surname = names[0].split()[-1] if names else ""
+    year = (published or "")[:4]
+    if len(names) > 2:
+        who = f"{surname} et al."
+    elif len(names) == 2:
+        who = f"{surname} and {names[1].split()[-1]}"
+    else:
+        who = surname
+    label = ", ".join(x for x in (who, year) if x)
+    return {"title": title, "authors": names, "year": year, "url": url, "label": label}
 
 
 @dataclass(frozen=True)
@@ -132,6 +150,30 @@ class Store:
                 "INSERT INTO documents (id, source, title) VALUES (%s, %s, %s)",
                 (doc_id, source, title),
             )
+
+    def set_document_meta(
+        self, doc_id: str, title: str, authors: list[str], url: str, published: str
+    ) -> None:
+        """Bibliographic details for citations (authors are stored "; "-separated)."""
+        self.conn.execute(
+            "UPDATE documents SET title = coalesce(nullif(%s, ''), title), authors = %s, "
+            "url = %s, published = %s WHERE id = %s",
+            (title, "; ".join(authors), url, published, doc_id),
+        )
+
+    def documents_meta(self, doc_ids) -> dict[str, dict]:
+        """Title, authors, short citation label, year and link for each document."""
+        rows = self.conn.execute(
+            "SELECT id, title, authors, url, published FROM documents WHERE id = ANY(%s)",
+            (list(doc_ids),),
+        ).fetchall()
+        return {r[0]: paper_meta(*r[1:]) for r in rows}
+
+    def documents_missing_meta(self) -> list[tuple[str, str]]:
+        """(doc id, source path) of documents without authors yet."""
+        return self.conn.execute(
+            "SELECT id, source FROM documents WHERE authors = '' ORDER BY indexed_at"
+        ).fetchall()
 
     def has_document(self, doc_id: str) -> bool:
         return (

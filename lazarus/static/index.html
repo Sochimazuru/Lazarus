@@ -47,11 +47,16 @@
   #ask { display:flex; gap:8px; }
   #ask input { flex:1; min-width:0; }
   #answer { white-space:pre-wrap; margin-top:12px; }
-  .cite { background:var(--chip); border-radius:5px; padding:0 4px; font-size:12px;
-          font-family:ui-monospace, monospace; cursor:pointer; }
+  .cite { background:var(--chip); border-radius:5px; padding:0 5px; font-size:12.5px; white-space:nowrap;
+          cursor:pointer; }
   .meta { color:var(--muted); font-size:13px; margin-top:8px; }
   .src { border-top:1px solid var(--line); padding:8px 0; font-size:13px; }
-  .src b { font-family:ui-monospace, monospace; font-weight:600; }
+  .src .paper { font-weight:600; font-size:14px; }
+  .src .paper a, a.cite { color:inherit; text-decoration:none; }
+  .src .paper a:hover, a.cite:hover { text-decoration:underline; }
+  .src .who { color:var(--muted); margin:2px 0 4px; }
+  .src.used .who b { color:var(--accent); }
+  .src .snip { color:var(--ink); opacity:.85; }
   .src.used b { color:var(--accent); }
   /* Both panels fit one screen on a 1080p display; taller windows get up to 520px each. */
   #map { height:clamp(300px, calc((100vh - 330px) / 2), 520px); }
@@ -482,13 +487,30 @@ $("ask").onsubmit = async (ev) => {
   try {
     const r = await api("/query", {method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({query: q, map: true})});
-    $("answer").innerHTML = r.answer.replace(/[&<>]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]))
-      .replace(/\[([0-9a-f]{8}:\d+)\]/g, '<span class="cite">[$1]</span>');
+    // Citations read as "Tran et al., 2026, p. 6"; hover for the title, click for the paper.
+    const byTag = new Map(r.sources.map((src) => [src.citation, src]));
+    $("answer").innerHTML = esc(r.answer).replace(/\[([0-9a-f]{8}):(\d+)\]/g, (m, d, page) => {
+      const src = byTag.get(m), p = (src && src.paper) || {};
+      const label = p.label ? `${esc(p.label)}, p.&nbsp;${page}` : `${d}:${page}`;
+      const title = esc([p.title, (p.authors || []).join(", ")].filter(Boolean).join(" — "));
+      return p.url
+        ? `<a class="cite" href="${esc(p.url)}" target="_blank" rel="noopener" title="${title}">${label}</a>`
+        : `<span class="cite" title="${title}">${label}</span>`;
+    });
     $("answerMeta").textContent = `confidence ${r.confidence} · retrieval ${r.retrieval_seconds}s · ${r.model}`;
-    $("sources").innerHTML = r.sources.map((s) => `<div class="src ${s.cited ? "used" : ""}">
-      <b>${s.citation}</b> ${s.modality} · ${s.methods.join("+")}<br>${s.snippet
-      .replace(/<[^>]+>/g, "").slice(0, 220)
-      .replace(/[&<>]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]))}…</div>`).join("");
+    $("sources").innerHTML = r.sources.map((src) => {
+      const p = src.paper || {}, names = p.authors || [];
+      const authors = names.length > 4 ? names.slice(0, 4).join(", ") + ", et al." : names.join(", ");
+      const title = p.title ? esc(p.title) : esc(src.citation);
+      const head = p.url ? `<a href="${esc(p.url)}" target="_blank" rel="noopener">${title}</a>` : title;
+      // Drop markup, including a tag cut in half where the snippet was truncated.
+      const snippet = esc(src.snippet.replace(/<[^>]*>/g, "").replace(/<[^>]*$/, "").slice(0, 200));
+      return `<div class="src ${src.cited ? "used" : ""}">
+        <div class="paper">${head}</div>
+        <div class="who">${esc(authors)}${p.year ? ` (${esc(p.year)})` : ""} · p. ${src.page}
+          · ${esc(src.modality)} · found by ${esc(src.methods.join(" + "))}${src.cited ? " · <b>cited</b>" : ""}</div>
+        <div class="snip">${snippet}…</div></div>`;
+    }).join("");
     lastChunkIds = r.chunk_ids;
     lastAnswer = r.answer;
     $("gQuery").disabled = false;

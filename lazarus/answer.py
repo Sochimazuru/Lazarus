@@ -97,3 +97,8 @@ def compose_answer(result: RetrievalResult, llm: OpenRouterClient, model: str) -
         for e in result.evidence
     ]
     return Answer(text, sources, confidence(result, cited_tags))
+
+
+def with_papers(sources: list[dict], meta: dict[str, dict]) -> list[dict]:
+    """Add each source's paper (title, authors, year, link, short label) for display."""
+    return [{**src, "paper": meta.get(src["doc_id"], {})} for src in sources]

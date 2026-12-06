@@ -14,7 +14,7 @@ import logging
 import re
 import time
 import xml.etree.ElementTree as ET
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
 
@@ -69,6 +69,7 @@ class Paper:
     published: str
     pdf_url: str
     score: int = 0
+    authors: list[str] = field(default_factory=list)
 
 
 def build_query(since: date, until: date, phrases: list[str] = QUERY_PHRASES) -> str:
@@ -99,6 +100,10 @@ def parse_feed(xml: str) -> list[Paper]:
                 abstract=" ".join(entry.findtext("a:summary", "", ATOM).split()),
                 published=entry.findtext("a:published", "", ATOM)[:10],
                 pdf_url=pdf,
+                authors=[
+                    " ".join((a.findtext("a:name", "", ATOM) or "").split())
+                    for a in entry.findall("a:author", ATOM)
+                ],
             )
         )
     return papers
@@ -142,6 +147,32 @@ def search(
             break
         time.sleep(pause_s)
     return sorted(found.values(), key=lambda p: (p.score, p.published), reverse=True)
+
+
+ARXIV_ID = re.compile(r"(\d{4}\.\d{4,5})(?:v\d+)?$")
+
+
+def arxiv_id_from_path(path: str) -> str | None:
+    """The arXiv id in a file name like ``data/papers/2611.04225.pdf``, if there is one."""
+    match = ARXIV_ID.search(Path(path).stem)
+    return match.group(1) if match else None
+
+
+def fetch_metadata(
+    ids: list[str], http: httpx.Client | None = None, batch: int = 100, pause_s: float = 3.0
+) -> dict[str, Paper]:
+    """Title, authors, date and link for arXiv ids, from the arXiv API."""
+    http = http or httpx.Client(timeout=120, headers={"User-Agent": USER_AGENT})
+    found: dict[str, Paper] = {}
+    for i in range(0, len(ids), batch):
+        part = ids[i : i + batch]
+        resp = http.get(API, params={"id_list": ",".join(part), "max_results": len(part)})
+        resp.raise_for_status()
+        for paper in parse_feed(resp.text):
+            found[paper.arxiv_id] = paper
+        if i + batch < len(ids):
+            time.sleep(pause_s)
+    return found
 
 
 def download(

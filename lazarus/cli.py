@@ -117,6 +117,12 @@ def cmd_index(settings: Settings, args: argparse.Namespace) -> None:
         embedder = Embedder(settings.embedding_model)
         store = _store(settings, embedder)
         _index_files(Indexer(settings, store, embedder, llm, not args.no_graph), files, work_dir)
+    try:  # bibliographic details for citations; harmless if offline
+        from lazarus.storage import Store
+
+        print("paper details:", json.dumps(enrich_papers(Store.existing(settings.database_url))))
+    except Exception as exc:  # never fail an index run over metadata
+        print(f"paper details skipped: {exc}")
     if llm:
         print(f"OpenRouter spend this run: ${llm.budget.spent_usd:.4f}")
 
@@ -302,7 +308,7 @@ def cmd_extract(settings: Settings, args: argparse.Namespace) -> None:
 
 
 def cmd_query(settings: Settings, args: argparse.Namespace) -> None:
-    from lazarus.answer import compose_answer
+    from lazarus.answer import compose_answer, with_papers
     from lazarus.embedding import Embedder
     from lazarus.humanize import humanize
     from lazarus.retrieval import retrieve
@@ -311,13 +317,18 @@ def cmd_query(settings: Settings, args: argparse.Namespace) -> None:
     if llm is None:
         sys.exit("OPENROUTER_KEY is not set")
     embedder = Embedder(settings.embedding_model)
-    result = retrieve(_store(settings, embedder), embedder, args.text, args.k)
+    store = _store(settings, embedder)
+    result = retrieve(store, embedder, args.text, args.k)
     answer = compose_answer(result, llm, settings.answer_model)
     print(humanize(answer.text))
-    print(f"\nconfidence {answer.confidence}  spend ${llm.budget.spent_usd:.5f}")
-    for s in answer.sources:
+    print(f"\nconfidence {answer.confidence}  spend ${llm.budget.spent_usd:.5f}\n\nSources:")
+    meta = store.documents_meta({s["doc_id"] for s in answer.sources})
+    for s in with_papers(answer.sources, meta):
         if s["cited"]:
-            print(f"  {s['citation']} {s['modality']}: {s['snippet'][:120]}")
+            paper = s["paper"]
+            who = f"{paper['label']}. " if paper.get("label") else ""
+            link = f" {paper['url']}" if paper.get("url") else ""
+            print(f"  {s['citation']} {who}{paper.get('title', '')}, p. {s['page']}.{link}")
 
 
 def cmd_snapshot(settings: Settings, args: argparse.Namespace) -> None:
@@ -388,6 +399,38 @@ def cmd_eval(settings: Settings, args: argparse.Namespace) -> None:
     (out / "report.md").write_text(report)
     print(report)
     print(f"OpenRouter spend this run: ${llm.budget.spent_usd:.4f}")
+
+
+def cmd_enrich(settings: Settings, args: argparse.Namespace) -> None:
+    """Fill in title, authors, date and link for papers, from the arXiv API."""
+    from lazarus.storage import Store
+
+    store = Store.existing(settings.database_url)
+    print(json.dumps(enrich_papers(store, dict(a.split("=", 1) for a in args.arxiv or []))))
+
+
+def enrich_papers(store, overrides: dict[str, str] | None = None) -> dict:
+    """Look up arXiv metadata for documents without authors. ``overrides`` maps a doc id
+    (or its first 8 characters) to an arXiv id for files not named after their arXiv id."""
+    from lazarus import sources
+
+    overrides = overrides or {}
+    wanted: dict[str, str] = {}
+    for doc_id, source in store.documents_missing_meta():
+        arxiv = (
+            overrides.get(doc_id) or overrides.get(doc_id[:8]) or sources.arxiv_id_from_path(source)
+        )
+        if arxiv:
+            wanted[doc_id] = arxiv
+    found = sources.fetch_metadata(sorted(set(wanted.values()))) if wanted else {}
+    updated = 0
+    for doc_id, arxiv in wanted.items():
+        paper = found.get(arxiv)
+        if paper:
+            url = f"https://arxiv.org/abs/{arxiv}"
+            store.set_document_meta(doc_id, paper.title, paper.authors, url, paper.published)
+            updated += 1
+    return {"looked_up": len(wanted), "updated": updated}
 
 
 def cmd_db(settings: Settings, args: argparse.Namespace) -> None:
@@ -473,6 +516,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("query", nargs="?", help="also show where this query lands (no LLM call)")
     p.add_argument("-k", type=int, default=8)
     p.add_argument("--out", default="data/snapshots")
+    p = sub.add_parser("enrich", help="add paper titles, authors and links from arXiv")
+    p.add_argument("--arxiv", nargs="*", help="DOCID=ARXIVID for files not named by arXiv id")
     p = sub.add_parser("eval", help="retrieval and answer metrics on a generated test set")
     p.add_argument("--questions", type=int, default=100, help="answerable test questions")
     p.add_argument(
@@ -498,6 +543,7 @@ def main(argv: list[str] | None = None) -> None:
         "snapshot": cmd_snapshot,
         "db": cmd_db,
         "eval": cmd_eval,
+        "enrich": cmd_enrich,
         "pods": cmd_pods,
         "serve": cmd_serve,
     }

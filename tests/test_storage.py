@@ -83,3 +83,29 @@ def test_audit_removes_leaked_example_and_demotes_ungrounded_numbers(dsn, embedd
     assert report["deleted"] == 1 and report["marked_inferred"] == 1
     stated = dict(store.conn.execute("SELECT target, stated FROM relations").fetchall())
     assert stated == {"55.0% accuracy": True, "61.3% accuracy": False}
+
+
+def test_paper_metadata_and_citation_labels(dsn, embedder):
+    from lazarus.answer import with_papers
+    from lazarus.storage import paper_meta
+
+    assert paper_meta("T", "Tien Tran; Namho Koh; Ayush Jain", "", "2026-09-28")["label"] == (
+        "Tran et al., 2026"
+    )
+    assert paper_meta("T", "Ann Lee; Bo Kim", "", "2025")["label"] == "Lee and Kim, 2025"
+    assert paper_meta("T", "", "", "")["label"] == ""
+    store = Store(dsn, embedder.model_name, embedder.dim)
+    store.replace_document("d1", "data/papers/2609.34139.pdf", "parsed title")
+    assert store.documents_missing_meta() == [("d1", "data/papers/2609.34139.pdf")]
+    store.set_document_meta(
+        "d1",
+        "Same Tasks",
+        ["Tien Tran", "Namho Koh", "X Y"],
+        "https://arxiv.org/abs/2609.34139",
+        "2026-09-28",
+    )
+    meta = store.documents_meta(["d1"])["d1"]
+    assert meta["title"] == "Same Tasks" and meta["label"] == "Tran et al., 2026"
+    assert store.documents_missing_meta() == []
+    src = with_papers([{"doc_id": "d1", "citation": "[d1:1]"}], store.documents_meta(["d1"]))
+    assert src[0]["paper"]["url"].endswith("2609.34139")
