@@ -29,7 +29,8 @@ Return JSON only:
                   "stated": true if the excerpt states it, false if you inferred it}}]}}
 
 Rules:
-- Metric values are entities of type Value, named with their unit, e.g. "71.2% top-1 accuracy".
+- Metric values are entities of type Value, named with their unit and metric, using only
+  numbers that appear in the excerpt. Never reuse wording from these instructions.
 - A cause of failure is a relation "caused_by" from the Issue; mark stated=false unless the
   authors say so themselves.
 - Use relation names in snake_case (achieved, targeted, evaluated_on, caused_by, ...).
@@ -154,6 +155,32 @@ def build_prompt(text: str) -> str:
     return PROMPT.format(types=", ".join(ENTITY_TYPES), text=text)
 
 
+_NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
+
+
+def numbers_in(name: str) -> list[str]:
+    """Multi-character numbers in an entity name (single digits are too common to check)."""
+    return [n.replace(",", "") for n in _NUMBER.findall(name) if len(n) > 1]
+
+
+def is_grounded(name: str, text: str) -> bool:
+    """True unless ``name`` contains a number that does not occur in ``text``."""
+    flat = text.replace(",", "")
+    return all(n in flat for n in numbers_in(name))
+
+
+def ground(relations: list[Relation], text: str) -> list[Relation]:
+    """An edge whose endpoint quotes a number absent from the source text was not stated by
+    the authors in those words: keep it, but as inferred (models sometimes paraphrase, or
+    echo an example instead of reading the excerpt)."""
+    return [
+        r
+        if not r.stated or (is_grounded(r.source, text) and is_grounded(r.target, text))
+        else Relation(r.source, r.relation, r.target, r.evidence, False)
+        for r in relations
+    ]
+
+
 def extract_graph(
     text: str, llm: OpenRouterClient, model: str, max_tokens: int = 1500
 ) -> tuple[list[Entity], list[Relation]]:
@@ -168,4 +195,5 @@ def extract_graph(
     )
     if _load_json(raw) is None:
         raise ExtractionError(f"reply is not a JSON object ({len(raw)} chars)")
-    return parse_graph(raw)
+    entities, relations = parse_graph(raw)
+    return entities, ground(relations, text)

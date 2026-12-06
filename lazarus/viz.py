@@ -97,16 +97,53 @@ def clean_title(title: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", title or "")).strip()
 
 
+# Words that link everything and so explain nothing; never chosen as hubs.
+GENERIC = {
+    "model",
+    "models",
+    "method",
+    "methods",
+    "baseline",
+    "baselines",
+    "ablation study",
+    "evaluation",
+    "training",
+    "experiment",
+    "experiments",
+    "authors",
+    "dataset",
+    "datasets",
+    "llms",
+    "llm",
+    "issue",
+    "results",
+    "approach",
+    "framework",
+    "benchmark",
+    "benchmarks",
+    "performance",
+    "accuracy",
+    "data",
+    "task",
+    "tasks",
+    "agent",
+    "agents",
+    "system",
+}
+
+
 def graph_view(
     store: Store, chunk_ids: list[int] | None = None, limit: int = 60, expand: int = 0
 ) -> dict:
     """Nodes and edges for drawing. Names that differ only in case are one node.
 
-    Without ``chunk_ids``: hub entities, ranked by how many different papers mention them,
-    with their most frequent relations. With ``chunk_ids`` (e.g. a query's evidence): the
-    entities and relations extracted from those chunks, marked ``core``; ``expand`` adds up
-    to that many more edges from the rest of the graph that touch those entities, edges
-    joining two core entities first, so the answer's facts show how they connect.
+    Without ``chunk_ids``: the failure overview. Hubs are Issue entities, ranked by how
+    many different papers raise them, with their most frequent relations.
+
+    With ``chunk_ids`` (e.g. a query's evidence): the entities and relations extracted from
+    those chunks, marked ``core``; ``expand`` adds up to that many more edges from the rest
+    of the graph that touch those entities, edges joining two core entities first, so the
+    answer's facts show how they connect.
     """
     agg = (
         "SELECT lower(source), relation, lower(target), bool_or(stated), count(*), "
@@ -133,13 +170,15 @@ def graph_view(
         rows = store.conn.execute(
             "WITH ends AS (SELECT lower(source) AS n, doc_id FROM relations "
             "  UNION ALL SELECT lower(target), doc_id FROM relations), "
-            "hubs AS (SELECT n FROM ends WHERE length(n) > 2 GROUP BY n "
+            "hubs AS (SELECT n FROM ends JOIN entities e ON e.key = n "
+            "  WHERE length(n) > 3 AND e.type = 'Issue' "
+            "  AND n <> ALL(%s) GROUP BY n "
             "  ORDER BY count(DISTINCT doc_id) DESC, count(*) DESC LIMIT %s) "
             + agg
             + "WHERE lower(source) IN (SELECT n FROM hubs) "
             "OR lower(target) IN (SELECT n FROM hubs) "
             "GROUP BY 1, 2, 3 ORDER BY count(*) DESC LIMIT %s",
-            (hubs, limit),
+            (list(GENERIC), hubs, limit),
         ).fetchall()
         core = set()
         tagged = [(*r, False) for r in rows]
@@ -252,7 +291,7 @@ def render_snapshots(
         for e in view["edges"]:
             g.add_edge(e["source"], e["target"], label=e["relation"], stated=e["stated"])
         fig, ax = plt.subplots(figsize=(14, 11), dpi=130)
-        pos = nx.spring_layout(g, k=1.6 / max(1, len(g) ** 0.5), seed=7, iterations=200)
+        pos = nx.spring_layout(g, k=2.6 / max(1, len(g) ** 0.5), seed=7, iterations=300)
         deg = dict(g.degree())
         nx.draw_networkx_edges(
             g,
@@ -288,9 +327,10 @@ def render_snapshots(
 
     stats = store.stats()
     draw_graph(
-        graph_view(store, limit=70),
-        f"Lazarus knowledge graph: entities shared by the most papers, of {stats['entities']:,} "
-        f"({stats['relations']:,} relations; solid = stated by authors, dashed = inferred)",
+        graph_view(store, limit=60),
+        f"Lazarus failure graph: issues raised by the most papers, and what they link to\n"
+        f"(from {stats['entities']:,} entities and {stats['relations']:,} relations; "
+        f"solid = stated by the authors, dashed = inferred)",
         out_dir / "knowledge_graph.png",
     )
 

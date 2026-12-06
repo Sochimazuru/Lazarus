@@ -366,6 +366,10 @@ def cmd_db(settings: Settings, args: argparse.Namespace) -> None:
         print(json.dumps(Store.existing(dsn).stats(), default=str, indent=2))
     elif args.action == "backup":
         print(localdb.backup(dsn, Path(settings.data_dir) / "backups"))
+    elif args.action == "audit":  # check stored graph edges against their source text
+        from lazarus.storage import Store
+
+        print(json.dumps(Store.existing(dsn).audit_graph()))
 
 
 def cmd_pods(settings: Settings, args: argparse.Namespace) -> None:
@@ -423,8 +427,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("query", nargs="?", help="also show where this query lands (no LLM call)")
     p.add_argument("-k", type=int, default=8)
     p.add_argument("--out", default="data/snapshots")
-    p = sub.add_parser("db", help="the local database without Docker: start, stop, status, backup")
-    p.add_argument("action", choices=["start", "stop", "status", "backup"])
+    p = sub.add_parser("db", help="the local database: start, stop, status, backup, audit")
+    p.add_argument("action", choices=["start", "stop", "status", "backup", "audit"])
     p.add_argument("--pgdata", help="data directory (default: LAZARUS_PGDATA or ~/.lazarus-pg)")
     p = sub.add_parser("pods", help="list RunPod pods")
     p.add_argument("--cleanup", action="store_true", help="terminate all lazarus- pods")

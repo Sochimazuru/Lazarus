@@ -57,3 +57,29 @@ def test_existing_index_opens_with_its_pinned_model(dsn, embedder):
     Store(dsn, embedder.model_name, embedder.dim)
     store = Store.existing(dsn)
     assert (store.embedding_model, store.dim) == (embedder.model_name, embedder.dim)
+
+
+def test_audit_removes_leaked_example_and_demotes_ungrounded_numbers(dsn, embedder):
+    import numpy as np
+
+    from lazarus.extraction import Entity, Relation
+
+    store = Store(dsn, embedder.model_name, embedder.dim)
+    store.replace_document("d1", "p.pdf", "Paper")
+    vec = np.zeros(embedder.dim, dtype=np.float32)
+    vec[0] = 1
+    cid = store.add_chunk("d1", 1, "text", "X reached 55.0% accuracy.", vec)
+    store.add_graph(
+        "d1",
+        cid,
+        [Entity("X", "Model", "")],
+        [
+            Relation("X", "achieved", "71.2% top-1 accuracy", "", True),
+            Relation("X", "achieved", "55.0% accuracy", "", True),
+            Relation("X", "achieved", "61.3% accuracy", "", True),
+        ],
+    )
+    report = store.audit_graph()
+    assert report["deleted"] == 1 and report["marked_inferred"] == 1
+    stated = dict(store.conn.execute("SELECT target, stated FROM relations").fetchall())
+    assert stated == {"55.0% accuracy": True, "61.3% accuracy": False}

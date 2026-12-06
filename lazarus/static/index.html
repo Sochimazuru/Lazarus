@@ -104,7 +104,7 @@
     <section>
       <h2>Knowledge graph</h2>
       <div class="tabs">
-        <button class="ghost" id="gAll" aria-pressed="true">Most connected</button>
+        <button class="ghost" id="gAll" aria-pressed="true">Failures across papers</button>
         <button class="ghost" id="gQuery" aria-pressed="false" disabled>Behind the last answer</button>
         <button class="ghost" id="gReplay" hidden>Replay</button>
       </div>
@@ -364,7 +364,7 @@ async function loadGraph(chunkIds) {
     ? `${core} relations extracted from the answer's ${chunkIds.length} sources (red, bold), ` +
       `then ${g.edges.length - core} links to the rest of the graph (grey). ` +
       `Red-ringed nodes are named in the answer. Hover an edge for the authors' words.`
-    : "Entities shared by the most papers. Solid edges: stated by the authors; dashed: inferred.";
+    : "Issues raised by the most papers and what they link to. Solid edges: stated by the authors; dashed: inferred.";
   drawGraph(query);
 }
 

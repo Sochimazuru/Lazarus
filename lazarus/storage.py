@@ -211,6 +211,37 @@ class Store:
         self.conn.execute("UPDATE chunks SET graph_done = false WHERE id = ANY(%s)", (ids,))
         return len(ids)
 
+    def audit_graph(self, leaked: tuple[str, ...] = ("71.2% top-1 accuracy",)) -> dict[str, int]:
+        """Repair stored edges: delete ones naming a ``leaked`` phrase (an example once in the
+        extraction prompt) that their chunk does not contain, and mark as inferred the
+        stated edges that quote a number absent from their chunk."""
+        from lazarus.extraction import is_grounded
+
+        deleted = 0
+        for phrase in leaked:
+            number = phrase.split("%")[0]
+            deleted += self.conn.execute(
+                "DELETE FROM relations r USING chunks c WHERE c.id = r.chunk_id "
+                "AND (lower(r.source) = lower(%s) OR lower(r.target) = lower(%s)) "
+                "AND position(%s in c.content) = 0",
+                (phrase, phrase, number),
+            ).rowcount
+        rows = self.conn.execute(
+            "SELECT r.id, r.source, r.target, c.content FROM relations r "
+            "JOIN chunks c ON c.id = r.chunk_id WHERE r.stated"
+        ).fetchall()
+        ungrounded = [
+            rid
+            for rid, src, tgt, text in rows
+            if not (is_grounded(src, text) and is_grounded(tgt, text))
+        ]
+        self.conn.execute("UPDATE relations SET stated = false WHERE id = ANY(%s)", (ungrounded,))
+        orphans = self.conn.execute(
+            "DELETE FROM entities e WHERE NOT EXISTS (SELECT 1 FROM relations r "
+            "WHERE lower(r.source) = e.key OR lower(r.target) = e.key)"
+        ).rowcount
+        return {"deleted": deleted, "marked_inferred": len(ungrounded), "orphans_removed": orphans}
+
     def pending_graph_chunks(self, after_id: int = 0, limit: int | None = None) -> list[Chunk]:
         """Chunks (id > ``after_id``) whose graph has not been extracted yet, in id order."""
         rows = self.conn.execute(
