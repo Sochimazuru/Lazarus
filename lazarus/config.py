@@ -33,6 +33,8 @@ class Settings:
     mineru_api_url: str
     mineru_backend: str
     data_dir: str
+    # Data directory of a local Postgres started without Docker (lazarus db); empty = none.
+    local_pgdata: str = ""
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -56,4 +58,5 @@ class Settings:
             mineru_api_url=os.getenv("LAZARUS_MINERU_API_URL", "").strip(),
             mineru_backend=os.getenv("LAZARUS_MINERU_BACKEND", "pipeline"),
             data_dir=os.getenv("LAZARUS_DATA_DIR", "data"),
+            local_pgdata=os.getenv("LAZARUS_PGDATA", "").strip(),
         )

@@ -1,4 +1,4 @@
-"""Command line: ``lazarus balance | fetch | index | extract | query | snapshot | pods | serve``."""
+"""Command line: ``lazarus <command>``; see ``lazarus --help`` for the list."""
 
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ POD_MAX_TOKENS = 3500
 # cuts any request after ~100 s (HTTP 524).
 POD_WORKERS = 32
 CAPACITY_WAIT_S = 120  # pause before retrying when RunPod has no free GPUs
+NEEDS_DB = {"index", "extract", "query", "snapshot", "serve"}
 SKIP_DIRS = {".obsidian", ".git", ".trash", "node_modules"}
 
 
@@ -343,6 +344,30 @@ def cmd_snapshot(settings: Settings, args: argparse.Namespace) -> None:
         print(p)
 
 
+def cmd_db(settings: Settings, args: argparse.Namespace) -> None:
+    """Manage the local database (no Docker): start, stop, status, backup."""
+    from lazarus import localdb
+
+    pgdata = Path(args.pgdata or settings.local_pgdata or "~/.lazarus-pg").expanduser()
+    dsn = settings.database_url or localdb.dsn_for(pgdata)
+    if args.action == "start":
+        uri = localdb.start(pgdata)
+        print(f"running: {uri}")
+        if not settings.database_url:
+            print(f"add to .env:\n  DATABASE_URL={uri}\n  LAZARUS_PGDATA={pgdata}")
+    elif args.action == "stop":
+        localdb.stop(pgdata)
+        print("stopped")
+    elif args.action == "status":
+        if not localdb.is_running(dsn):
+            sys.exit(f"not running ({dsn}); start it with `lazarus db start`")
+        from lazarus.storage import Store
+
+        print(json.dumps(Store.existing(dsn).stats(), default=str, indent=2))
+    elif args.action == "backup":
+        print(localdb.backup(dsn, Path(settings.data_dir) / "backups"))
+
+
 def cmd_pods(settings: Settings, args: argparse.Namespace) -> None:
     client = RunPodClient(settings.runpod_key)
     if args.cleanup:
@@ -398,6 +423,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("query", nargs="?", help="also show where this query lands (no LLM call)")
     p.add_argument("-k", type=int, default=8)
     p.add_argument("--out", default="data/snapshots")
+    p = sub.add_parser("db", help="the local database without Docker: start, stop, status, backup")
+    p.add_argument("action", choices=["start", "stop", "status", "backup"])
+    p.add_argument("--pgdata", help="data directory (default: LAZARUS_PGDATA or ~/.lazarus-pg)")
     p = sub.add_parser("pods", help="list RunPod pods")
     p.add_argument("--cleanup", action="store_true", help="terminate all lazarus- pods")
     p = sub.add_parser("serve", help="run the REST API")
@@ -413,10 +441,16 @@ def main(argv: list[str] | None = None) -> None:
         "extract": cmd_extract,
         "query": cmd_query,
         "snapshot": cmd_snapshot,
+        "db": cmd_db,
         "pods": cmd_pods,
         "serve": cmd_serve,
     }
-    commands[args.command](Settings.from_env(), args)
+    settings = Settings.from_env()
+    if args.command in NEEDS_DB and settings.local_pgdata:
+        from lazarus.localdb import ensure_running
+
+        ensure_running(settings.database_url, settings.local_pgdata)
+    commands[args.command](settings, args)
 
 
 if __name__ == "__main__":

@@ -87,6 +87,10 @@ def create_app(
     settings = settings or Settings.from_env()
     if not settings.api_key:
         raise RuntimeError("LAZARUS_API_KEY must be set")
+    if settings.local_pgdata and store_factory is None:
+        from lazarus.localdb import ensure_running
+
+        ensure_running(settings.database_url, settings.local_pgdata)
     embedder = embedder or Embedder(settings.embedding_model)
     if llm is None and settings.openrouter_key:
         llm = OpenRouterClient(

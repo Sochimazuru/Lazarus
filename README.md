@@ -74,6 +74,21 @@ uv pip install -e ".[embed,viz,dev]"
 lazarus balance                       # checks your OpenRouter and RunPod keys
 ```
 
+**No Docker?** (e.g. a Windows build where Docker Desktop cannot run) Use a local
+Postgres with pgvector instead; its data is an ordinary folder that survives restarts:
+
+```bash
+uv pip install -e ".[localdb]"
+lazarus db start                      # prints the two lines to add to .env:
+#   DATABASE_URL=postgresql://postgres:@/postgres?host=/home/you/.lazarus-pg
+#   LAZARUS_PGDATA=/home/you/.lazarus-pg
+```
+
+With `LAZARUS_PGDATA` set, `index`, `extract`, `query`, `snapshot` and `serve` start the
+database themselves when it is down. `lazarus db status | stop | backup` manage it; a
+backup is a `pg_dump` file in `data/backups/` that `pg_restore` loads into any Postgres
+with pgvector, including the Docker one.
+
 Then build an index and use it:
 
 ```bash
