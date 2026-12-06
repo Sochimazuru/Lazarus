@@ -9,6 +9,7 @@ process, so commands that need the database start it when it is down (``ensure_r
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 import subprocess
 import time
@@ -45,19 +46,50 @@ def start(pgdata: Path) -> str:
     return server.get_uri()
 
 
-def _bin(name: str) -> str:
+def _candidates(name: str) -> list[str]:
+    """The tool from pgserver's bundle and from PATH, in that order (existing ones only)."""
+    found = []
     try:
         import pgserver
 
-        candidate = Path(pgserver.__file__).parent / "pginstall" / "bin" / name
-        if candidate.exists():
-            return str(candidate)
+        bundled = Path(pgserver.__file__).parent / "pginstall" / "bin" / name
+        if bundled.exists():
+            found.append(str(bundled))
     except ImportError:
         pass
-    found = shutil.which(name)
+    on_path = shutil.which(name)
+    if on_path and on_path not in found:
+        found.append(on_path)
+    return found
+
+
+def _bin(name: str) -> str:
+    found = _candidates(name)
     if not found:
         raise RuntimeError(f"{name} not found; install the localdb extra or PostgreSQL tools")
-    return found
+    return found[0]
+
+
+def _major(version_text: str) -> int:
+    match = re.search(r"(\d+)(?:\.\d+)?", version_text)
+    return int(match.group(1)) if match else 0
+
+
+def pg_dump_for(dsn: str) -> str:
+    """A pg_dump at least as new as the server: pg_dump refuses to dump a newer server."""
+    with psycopg.connect(dsn, connect_timeout=5) as conn:
+        server = conn.info.server_version // 10000
+    versions = {}
+    for path in _candidates("pg_dump"):
+        out = subprocess.run([path, "--version"], capture_output=True, text=True).stdout
+        versions[path] = _major(out)
+        if versions[path] >= server:
+            return path
+    seen = ", ".join(f"{p} ({v})" for p, v in versions.items()) or "none"
+    raise RuntimeError(
+        f"no pg_dump for PostgreSQL {server}+ (found: {seen}); "
+        f"install postgresql-client-{server} or newer"
+    )
 
 
 def stop(pgdata: Path) -> None:
@@ -86,7 +118,7 @@ def backup(dsn: str, out_dir: Path) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"lazarus-{time.strftime('%Y%m%d-%H%M')}.dump"
     subprocess.run(
-        [_bin("pg_dump"), "-Fc", "-Z", "6", "--no-owner", "--no-privileges", "-f", str(path), dsn],
+        [pg_dump_for(dsn), "-Fc", "-Z", "6", "--no-owner", "--no-privileges", "-f", str(path), dsn],
         check=True,
     )
     (out_dir / "LATEST").write_text(path.name + "\n", encoding="utf-8")
