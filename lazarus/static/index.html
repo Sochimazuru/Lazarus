@@ -53,8 +53,9 @@
   .src { border-top:1px solid var(--line); padding:8px 0; font-size:13px; }
   .src b { font-family:ui-monospace, monospace; font-weight:600; }
   .src.used b { color:var(--accent); }
-  #map { height:520px; }
-  #graph { height:520px; border-radius:8px; }
+  /* Both panels fit one screen on a 1080p display; taller windows get up to 520px each. */
+  #map { height:clamp(300px, calc((100vh - 330px) / 2), 520px); }
+  #graph { height:clamp(300px, calc((100vh - 330px) / 2), 520px); border-radius:8px; }
   .tabs { display:flex; gap:6px; margin-bottom:10px; }
   .tabs button { padding:5px 10px; font-size:13px; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
@@ -170,24 +171,25 @@ function drawMap(queryPoint, hitIds) {
     marker: {size: 4, opacity: queryPoint ? 0.25 : 0.6, color: points.map((p) => docColour(p.doc_id))},
   }];
   if (queryPoint) {
+    // No query marker: the answering paper's cluster is highlighted instead, and the chunks
+    // retrieved for the answer are ringed.
     const hits = hitIds.map((i) => byId.get(i)).filter(Boolean);
-    const lx = [], ly = [];
-    for (const h of hits) { lx.push(queryPoint.x, h.x, null); ly.push(queryPoint.y, h.y, null); }
-    traces.push({type: "scatter", mode: "lines", x: lx, y: ly, hoverinfo: "skip",
-      line: {color: "#b4232a", width: 1}, name: "retrieved"});
-    traces.push({type: "scatter", mode: "markers", name: "retrieved chunks",
+    const counts = {};
+    hits.forEach((h) => { counts[h.doc_id] = (counts[h.doc_id] || 0) + 1; });
+    const top = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+    const paper = top ? points.filter((p) => p.doc_id === top[0]) : [];
+    traces.push({type: "scattergl", mode: "markers", name: "the answering paper",
+      x: paper.map((p) => p.x), y: paper.map((p) => p.y), hoverinfo: "skip",
+      marker: {size: 5, color: "#e4572e", opacity: 0.85}});
+    traces.push({type: "scatter", mode: "markers", name: "chunks retrieved for the answer",
       x: hits.map((h) => h.x), y: hits.map((h) => h.y),
       text: hits.map((h) => (docs[h.doc_id] || h.doc_id).slice(0, 80)), hoverinfo: "text",
-      marker: {size: 11, color: "rgba(0,0,0,0)", line: {color: "#1d1d1b", width: 1.5}}});
-    traces.push({type: "scatter", mode: "markers", name: "your query",
-      x: [queryPoint.x], y: [queryPoint.y],
-      text: [`query at (${queryPoint.x.toFixed(2)}, ${queryPoint.y.toFixed(2)})`], hoverinfo: "text",
-      marker: {size: 20, symbol: "star", color: "#b4232a", line: {color: "#fff", width: 1}}});
+      marker: {size: 12, color: "#c0392b", line: {color: "#1d1d1b", width: 1.5}}});
   }
   const dark = matchMedia("(prefers-color-scheme: dark)").matches;
   Plotly.react("map", traces, {
-    margin: {l: 10, r: 10, t: 10, b: 10}, showlegend: !!queryPoint,
-    legend: {orientation: "h", y: -0.02},
+    margin: {l: 10, r: 10, t: 28, b: 10}, showlegend: !!queryPoint,
+    legend: {orientation: "h", x: 0, y: 1.08, bgcolor: "rgba(0,0,0,0)"},
     paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)",
     font: {color: dark ? "#ecebe6" : "#1d1d1b"},
     xaxis: {visible: false}, yaxis: {visible: false},
@@ -208,7 +210,8 @@ function focusBox(q, ids) {
     const cut = Math.max(median(d) * 3, 0.5);
     pts = pts.filter((_, i) => d[i] <= cut);
   }
-  const xs = [q.x, ...pts.map((p) => p.x)], ys = [q.y, ...pts.map((p) => p.y)];
+  const xs = pts.length ? pts.map((p) => p.x) : [q.x];
+  const ys = pts.length ? pts.map((p) => p.y) : [q.y];
   const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
   const pad = Math.max(x1 - x0, y1 - y0, 1.2) * 0.6;
   const counts = {};
@@ -220,15 +223,15 @@ function focusBox(q, ids) {
 
 function median(a) { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; }
 
-function zoomTo(box, ms = 1600) {
+function zoomTo(box, steps = 40) {
   const gd = $("map");
   if (!box || !gd.layout || !gd.layout.xaxis.range) return;
   cancelAnimationFrame(zoomFrame);
   const fx = gd.layout.xaxis.range.slice(), fy = gd.layout.yaxis.range.slice();
   const ease = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
-  const t0 = performance.now();
-  const step = (now) => {
-    const t = Math.min(1, (now - t0) / ms), k = ease(t);
+  let i = 0;  // a fixed number of frames, so the glide stays smooth on slow machines too
+  const step = () => {
+    const t = Math.min(1, ++i / steps), k = ease(t);
     Plotly.relayout(gd, {
       "xaxis.range": [fx[0] + (box.x[0] - fx[0]) * k, fx[1] + (box.x[1] - fx[1]) * k],
       "yaxis.range": [fy[0] + (box.y[0] - fy[0]) * k, fy[1] + (box.y[1] - fy[1]) * k],
@@ -241,25 +244,34 @@ function zoomTo(box, ms = 1600) {
 
 function arrive(box) {
   const gd = $("map");
-  Plotly.relayout(gd, {annotations: box.doc ? [{
-    x: box.q.x, y: box.y[1], yanchor: "top", showarrow: false, text: `<b>${esc(box.doc.slice(0, 70))}</b>`,
-    font: {size: 12}, bgcolor: "rgba(255,255,255,0.75)", borderpad: 4,
-  }] : []});
-  $("mapCaption").textContent = `Zoomed to where the answer lives: the query (star) and ` +
-    `${box.n} cited chunk${box.n === 1 ? "" : "s"}` + (box.doc ? ` from “${box.doc.slice(0, 80)}”.` : ".");
+  const cx = (box.x[0] + box.x[1]) / 2;
+  const inset = (a, f) => [a[0] + (a[1] - a[0]) * f, a[1] - (a[1] - a[0]) * f];
+  const [x0, x1] = inset(box.x, 0.18), [y0, y1] = inset(box.y, 0.18);
+  Plotly.relayout(gd, {
+    shapes: [{type: "circle", xref: "x", yref: "y", x0, x1, y0, y1,
+      line: {color: "#c0392b", width: 2, dash: "dash"}, fillcolor: "rgba(228,87,46,0.10)"}],
+    annotations: box.doc ? [{
+      x: cx, y: y0, ax: 0, ay: 55, showarrow: true, arrowhead: 3, arrowcolor: "#c0392b",
+      arrowwidth: 2, text: `The answer lives in this cluster:<br><b>${esc(box.doc.slice(0, 60))}</b>`,
+      font: {size: 12}, bgcolor: "rgba(255,255,255,0.9)", bordercolor: "#c0392b", borderpad: 5,
+    }] : [],
+  });
+  $("mapCaption").textContent = `Zoomed to the cluster that answers the question: ${box.n} ` +
+    `cited chunk${box.n === 1 ? "" : "s"}` + (box.doc ? ` from “${box.doc.slice(0, 80)}”.` : ".");
   $("mapZoom").hidden = false; $("mapReset").hidden = false;
-  const star = gd.data.findIndex((t) => t.name === "your query");
-  let beat = 0;  // pulse the star a few times
+  const ring = gd.data.findIndex((t) => t.name === "chunks retrieved for the answer");
+  let beat = 0;  // pulse the retrieved chunks a few times
   const pulse = setInterval(() => {
-    if (star < 0 || beat++ >= 6) { clearInterval(pulse); return; }
-    Plotly.restyle(gd, {"marker.size": [beat % 2 ? 34 : 20]}, [star]);
+    if (ring < 0 || beat++ >= 6) { clearInterval(pulse); return; }
+    Plotly.restyle(gd, {"marker.size": [beat % 2 ? 18 : 12]}, [ring]);
   }, 260);
 }
 
-$("mapZoom").onclick = () => zoomTo(lastFocus, 900);
+$("mapZoom").onclick = () => zoomTo(lastFocus, 24);
 $("mapReset").onclick = () => {
   cancelAnimationFrame(zoomFrame);
-  Plotly.relayout($("map"), {"xaxis.autorange": true, "yaxis.autorange": true, annotations: []});
+  Plotly.relayout($("map"), {"xaxis.autorange": true, "yaxis.autorange": true, annotations: [],
+    shapes: []});
   $("mapCaption").textContent = "";
 };
 
@@ -294,7 +306,7 @@ function nodeStyle(n, mentioned) {
       ? {background: base, border: mentioned ? "#b4232a" : "#1d1d1b", highlight: {background: base}}
       : {background: base + "55", border: base + "88"},
     borderWidth: n.core ? (mentioned ? 4 : 2) : 1,
-    font: {size: n.core ? 14 : 10, bold: mentioned},
+    font: {size: n.core ? 26 : 19, bold: mentioned},
   };
 }
 
@@ -311,51 +323,136 @@ function edgeStyle(e, i) {
   };
 }
 
+// Fixed radial-tree layout: each connected cluster is a tree grown from its most connected
+// entity, one ring per step out, every branch in its own angular slice (sized by its leaf
+// count), rings stretched to the panel's wide shape. No physics, so nothing drifts or overlaps.
+function radialLayout(nodeIds, edgeList, rx = 300, ry = 120) {
+  const adj = new Map(nodeIds.map((id) => [id, []]));
+  edgeList.forEach((e) => {
+    if (adj.has(e.source) && adj.has(e.target) && e.source !== e.target) {
+      adj.get(e.source).push(e.target); adj.get(e.target).push(e.source);
+    }
+  });
+  const pos = {}, seen = new Set();
+  let offsetX = 0, offsetY = 0, rowHeight = 0;
+  const rowWidth = 2600;  // wrap clusters into rows so the whole layout stays panel-shaped
+  const roots = [...nodeIds].sort((a, b) => adj.get(b).length - adj.get(a).length);
+  for (const root of roots) {
+    if (seen.has(root)) continue;
+    const children = new Map(), order = [root];
+    seen.add(root);
+    for (let i = 0; i < order.length; i++) {  // BFS tree
+      const kids = adj.get(order[i]).filter((n) => !seen.has(n));
+      kids.forEach((n) => seen.add(n));
+      children.set(order[i], kids);
+      order.push(...kids);
+    }
+    const leaves = new Map();
+    const count = (n) => {
+      const kids = children.get(n) || [];
+      const c = kids.length ? kids.reduce((s, k) => s + count(k), 0) : 1;
+      leaves.set(n, c);
+      return c;
+    };
+    count(root);
+    const local = {[root]: [0, 0]};
+    let depthMax = 0;
+    const place = (n, lo, hi, depth) => {
+      const kids = children.get(n) || [];
+      const total = kids.reduce((s, k) => s + leaves.get(k), 0) || 1;
+      let start = lo;
+      for (const k of kids) {
+        const span = (hi - lo) * leaves.get(k) / total, a = start + span / 2, r = depth + 1;
+        local[k] = [rx * r * Math.cos(a), ry * r * Math.sin(a)];
+        depthMax = Math.max(depthMax, r);
+        place(k, start, start + span, depth + 1);
+        start += span;
+      }
+    };
+    place(root, -Math.PI, Math.PI, 0);
+    const width = 2 * rx * Math.max(depthMax, 0.5), height = 2 * ry * Math.max(depthMax, 0.5);
+    if (offsetX > 0 && offsetX + width > rowWidth) {
+      offsetX = 0; offsetY += rowHeight + 120; rowHeight = 0;
+    }
+    for (const [n, [x, y]] of Object.entries(local)) {
+      pos[n] = [x + offsetX + width / 2, y + offsetY + height / 2];
+    }
+    offsetX += width + 160;
+    rowHeight = Math.max(rowHeight, height);
+  }
+  return pos;
+}
+
 function drawGraph(animate) {
   clearInterval(animTimer);
   const dark = matchMedia("(prefers-color-scheme: dark)").matches;
   const nodes = new vis.DataSet(), edges = new vis.DataSet();
   network = new vis.Network($("graph"), {nodes, edges}, {
-    nodes: {shape: "dot", scaling: {min: 6, max: 34},
+    nodes: {shape: "dot", scaling: {min: 8, max: 30, label: {enabled: false, drawThreshold: 3}},
             font: {color: dark ? "#ecebe6" : "#1d1d1b"}},
-    edges: {smooth: {type: "continuous"}, font: {color: dark ? "#a3a29b" : "#555"}},
-    physics: {barnesHut: {springLength: 130, avoidOverlap: 0.2}, stabilization: false},
+    edges: {smooth: {type: "curvedCW", roundness: 0.08},
+            font: {color: dark ? "#a3a29b" : "#555"}},
+    physics: false,
     interaction: {hover: true, tooltipDelay: 120},
   });
   const text = lastAnswer.toLowerCase();
   const mentioned = (n) => n.id.length > 3 && text.includes(n.id.toLowerCase());
   const byId = new Map(graphData.nodes.map((n) => [n.id, n]));
-  const addNode = (id) => { if (!nodes.get(id)) nodes.add(nodeStyle(byId.get(id), mentioned(byId.get(id)))); };
+  const pos = radialLayout(graphData.nodes.map((n) => n.id), graphData.edges);
+  const addNode = (id) => {
+    if (nodes.get(id) || !byId.get(id)) return;
+    const [x, y] = pos[id] || [0, 0];
+    nodes.add({...nodeStyle(byId.get(id), mentioned(byId.get(id))), x, y});
+  };
   const order = graphData.edges.map((e, i) => [e, i])
     .sort(([a], [b]) => (b.core - a.core) || (b.count - a.count));
+  // Frame the whole layout from its own bounding box (not from whichever nodes are showing),
+  // never so small that labels stop being readable.
+  const frame = (ms) => {
+    const xs = Object.values(pos).map((p) => p[0]), ys = Object.values(pos).map((p) => p[1]);
+    if (!xs.length) return;
+    const box = $("graph").getBoundingClientRect();
+    const w = Math.max(...xs) - Math.min(...xs) + 320, h = Math.max(...ys) - Math.min(...ys) + 140;
+    const scale = Math.max(0.42, Math.min(box.width / w, box.height / h, 1.1));
+    network.moveTo({
+      position: {x: (Math.max(...xs) + Math.min(...xs)) / 2, y: (Math.max(...ys) + Math.min(...ys)) / 2},
+      scale, animation: ms ? {duration: ms} : false,
+    });
+  };
   if (!animate) {
     graphData.nodes.forEach((n) => addNode(n.id));
     order.forEach(([e, i]) => edges.add(edgeStyle(e, i)));
+    frame(0);
     return;
   }
   // Build the graph up fact by fact: the answer's own relations first (red), then the
-  // links that connect them to the rest of the corpus (grey).
-  graphData.nodes.filter((n) => n.core).forEach((n) => addNode(n.id));
+  // links that connect them to the rest of the corpus (grey). Positions are final from
+  // the start, so the view is framed once and only the facts appear.
+  graphData.nodes.forEach((n) => addNode(n.id));
+  nodes.update(graphData.nodes.map((n) => ({id: n.id, hidden: true})));
+  frame(0);
   let step = 0;
   $("gReplay").hidden = true;
   animTimer = setInterval(() => {
     if (step >= order.length) {
       clearInterval(animTimer);
-      network.fit({animation: {duration: 600}});
-      $("gReplay").hidden = false;
+      nodes.update(graphData.nodes.map((n) => ({id: n.id, hidden: false})));
+      frame(500);
+      setTimeout(() => { $("gReplay").hidden = false; }, 700);
       return;
     }
     const [e, i] = order[step++];
-    addNode(e.source); addNode(e.target);
+    nodes.update([{id: e.source, hidden: false}, {id: e.target, hidden: false}]);
     edges.add(edgeStyle(e, i));
     if (e.core) network.selectEdges([i]);
-  }, 90);
+  }, 180);
 }
 
 async function loadGraph(chunkIds) {
   $("graphErr").textContent = "";
   const query = Boolean(chunkIds && chunkIds.length);
-  const qs = query ? `?chunk_ids=${chunkIds.join(",")}&limit=40&expand=40` : "?limit=60";
+  // Few enough facts to read: the answer's strongest relations and a handful of links.
+  const qs = query ? `?chunk_ids=${chunkIds.join(",")}&limit=7&expand=6` : "?limit=36";
   const g = await api(`/viz/graph${qs}`);
   graphData = {mode: query ? "query" : "all", ...g};
   setPressed(graphData.mode);
