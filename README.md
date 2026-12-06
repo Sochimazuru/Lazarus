@@ -5,6 +5,8 @@ machine-learning projects missed their targets**. It reads papers, reports and n
 figures, tables and equations), builds a knowledge graph and a vector index in PostgreSQL,
 and answers questions with evidence and `[DocID:Page]` citations.
 
+![Lazarus answering a question: cited answer, the vector map zooming to the answering paper, and the knowledge graph behind the answer](docs/media/lazarus_demo.gif)
+
 ```mermaid
 flowchart LR
     A[PDF / Markdown / URL] --> B[MinerU parse<br/>local or RunPod GPU]
@@ -135,40 +137,101 @@ With `--gpu`, the heavy steps run on temporary pods, each dropped after use:
 
 Figure captions use OpenRouter (images only; tables are already text) and are cached.
 
-## Pilot results (December 2026)
+## The index (December 2026)
 
-50 arXiv papers from 5 Sep – 2 Dec 2026 (1,248 pages), chosen by `lazarus fetch` from 341
-candidates matching strong failure phrases:
+| | |
+|---|---|
+| Papers | 110 arXiv papers published 7 Sep – 2 Dec 2026 (2,368 pages), chosen by `lazarus fetch` from 341 matching strong failure phrases, plus one 2019 reference paper |
+| Chunks | 11,398: 10,159 text, 951 tables, 288 figures (194 with a vision-model description) |
+| Tokens | 3.27 M (Qwen tokenizer); median chunk 191, 95th percentile 899 |
+| Embeddings | 11,398 × 1024-d (Qwen3-Embedding-0.6B), HNSW cosine index in pgvector |
+| Knowledge graph | 72,309 entities, 72,989 relations, 86% stated by the authors; 7,111 `caused_by` edges |
 
-| Step | Where | Time | Cost |
-|---|---|---|---|
-| Parse (MinerU 3.4.5) | RTX-class pod | 44 min | $0.12 |
-| Embed + captions | vLLM pod + OpenRouter | ~25 min | $0.20 OpenRouter (tables included, since fixed) |
-| Graph extraction | vLLM pods, Qwen3-4B | ~100 min | $0.36 |
+Built on rented 24 GB GPUs ($0.16–0.24/hour). Parsing 50 papers (1,248 pages) took 44 minutes
+on one GPU; the next 60 took 18 minutes on two pods in parallel. Graph extraction ran about
+4.5 hours of pod time at ~850 generated tokens/s. The whole build, including failed
+experiments and two evaluation runs, cost about **$1.37 of RunPod and $0.47 of OpenRouter**.
+A question costs about $0.002.
 
-Result: 5,901 chunks, 22,196 entities, 19,531 relations (85% marked as stated by the
-authors). 1,742 chunks, mostly large tables, are still pending extraction. A query costs
-about $0.002.
+**Data source.** Papers come from the public [arXiv API](https://info.arxiv.org/help/api/index.html)
+(categories cs.LG, cs.CL, cs.CV, cs.AI, stat.ML), searched for negative results, failed
+reproductions and generalisation failures. The PDFs, parsed text and index stay on the
+machine that builds them (`data/` is not committed); each paper keeps its own licence.
 
 ## Web UI and pictures of the index
 
 `lazarus serve`, then open <http://localhost:8000/ui/> and enter the API key. The page:
 
-- answers questions with citations and lists the evidence it used;
+- answers questions with citations and lists the evidence it used, with how each passage
+  was found (vector, keyword, graph);
 - plots every chunk on a **2-D map of the 1024-d embedding space** (UMAP, colour = paper),
-  places the query on that map as a star and draws lines to the chunks it retrieved;
-- shows the **knowledge graph**: entities shared by the most papers, or the entities and
-  relations behind the last answer (solid = stated by the authors, dashed = inferred);
+  then glides into the cluster of the paper that answers, rings the retrieved chunks and
+  labels the cluster;
+- shows the **knowledge graph** as a radial tree: issues raised across papers, or the facts
+  behind the last answer appearing one by one (solid = stated by the authors, dashed =
+  inferred; hover an edge for the authors' sentence);
 - uploads a PDF, Markdown file or URL into the index.
+
+| The vector map flies to the answer | The knowledge graph behind the answer |
+|---|---|
+| ![Vector map zooming into the answering paper's cluster](docs/media/vector_map.gif) | ![Knowledge graph built fact by fact](docs/media/knowledge_graph.gif) |
+
+![Typing a question and getting a cited answer](docs/media/response.gif)
 
 The same views as PNG files (no LLM call):
 
 ```bash
-lazarus snapshot "Why did trajectory replay fail to improve GSM8K accuracy?"
-# data/snapshots/vector_map.png, knowledge_graph.png, query_on_map.png, query_graph.png
+lazarus snapshot "Why do mobile GUI agents fail to generalize to new apps?"
+# data/snapshots/vector_map.png, query_on_map.png, knowledge_graph.png, query_graph.png
 ```
 
+| Vector space: 11,398 chunks, one colour per paper | Where a question lands |
+|---|---|
+| ![Vector space](docs/snapshots/vector_map.png) | ![Query highlighted on the vector map](docs/snapshots/query_on_map.png) |
+
+| Recurring failure issues across papers | The facts behind one answer |
+|---|---|
+| ![Failure overview of the knowledge graph](docs/snapshots/knowledge_graph.png) | ![Knowledge graph behind an answer](docs/snapshots/query_graph.png) |
+
 Install the `viz` extra for these (`uv pip install -e ".[viz]"`).
+
+## Evaluation
+
+`lazarus eval` writes a test set and measures the system on it
+([full report](docs/eval/report.md)). Questions are generated from 100 sampled passages, one
+per paper, each with a reference answer, so the passage and paper that answer it are known.
+Ten more ask about invented models and benchmarks that the index cannot answer.
+
+**Retrieval** (100 questions, no LLM calls):
+
+| Method | Hit@1 | Hit@5 | Hit@10 | MRR | nDCG@10 | Right paper in top 5 |
+|---|---|---|---|---|---|---|
+| **Hybrid (tuned)** | 0.64 | **0.90** | **0.94** | 0.75 | **0.80** | 1.00 |
+| Vector only | **0.68** | 0.88 | 0.92 | **0.76** | **0.80** | 1.00 |
+| Keyword only | 0.22 | 0.51 | 0.66 | 0.34 | 0.42 | 0.74 |
+| Graph only | 0.12 | 0.30 | 0.48 | 0.20 | 0.27 | 0.87 |
+
+Hit@k equals Recall@k here (one source passage per question). Median retrieval time is 4 s,
+mostly embedding the question on a laptop CPU. The design's original fusion (k=60,
+0.50/0.35/0.15) ranked the source passage first less often than vector search alone; weights
+retuned on half the questions and checked on the other half raised held-out Hit@1 from 0.44
+to 0.62 and nDCG@10 from 0.68 to 0.78.
+
+**Answers** (40 answerable + 10 unanswerable questions):
+
+| Metric | Result |
+|---|---|
+| Faithfulness: answer claims supported by the retrieved passages | 0.81 |
+| Correctness against the reference answer (fully correct) | 0.79 (63%) |
+| Relevance | 1.00 |
+| Answers with citations / citing the source paper | 1.00 / 1.00 |
+| Abstained on unanswerable questions | 90% |
+| Refused an answerable question | 7.5% |
+| Mean confidence when correct / not | 0.62 / 0.58 |
+
+Faithfulness, correctness, relevance and abstention are graded by the same small model that
+answers, and 40 graded answers is a small sample: read them as indicative. The confidence
+score barely separates right from wrong answers and is the next thing to improve.
 
 ## REST API
 
