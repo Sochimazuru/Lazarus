@@ -35,7 +35,7 @@ POD_MAX_TOKENS = 3500
 # cuts any request after ~100 s (HTTP 524).
 POD_WORKERS = 32
 CAPACITY_WAIT_S = 120  # pause before retrying when RunPod has no free GPUs
-NEEDS_DB = {"index", "extract", "query", "snapshot", "serve"}
+NEEDS_DB = {"index", "extract", "query", "snapshot", "serve", "eval"}
 SKIP_DIRS = {".obsidian", ".git", ".trash", "node_modules"}
 
 
@@ -347,6 +347,49 @@ def cmd_snapshot(settings: Settings, args: argparse.Namespace) -> None:
         print(p)
 
 
+def cmd_eval(settings: Settings, args: argparse.Namespace) -> None:
+    """Retrieval and answer-quality metrics on a generated test set (see evaluation.py)."""
+    from lazarus import evaluation
+    from lazarus.embedding import Embedder
+
+    llm = _llm(settings)
+    if llm is None:
+        sys.exit("OPENROUTER_KEY is not set (needed to write test questions and grade answers)")
+    out = Path(settings.data_dir) / "eval"
+    embedder = Embedder(settings.embedding_model)
+    store = _store(settings, embedder)
+    cases = evaluation.build_testset(
+        store, llm, settings.llm_model, args.questions, out / "testset.jsonl"
+    )
+    print(
+        f"test set: {sum(c.answerable for c in cases)} answerable, "
+        f"{sum(not c.answerable for c in cases)} unanswerable",
+        flush=True,
+    )
+    retrieval = evaluation.evaluate_retrieval(store, embedder, cases)
+    print(json.dumps({k: v for k, v in retrieval.items()}, indent=2), flush=True)
+    generation = None
+    if args.answers:
+        generation = evaluation.evaluate_generation(
+            store, embedder, cases, llm, settings.answer_model, args.answers
+        )
+    stats = store.stats()
+    meta = {
+        "documents": stats["documents"],
+        "chunks": stats["chunks"],
+        "relations": stats["relations"],
+        "answerable": sum(c.answerable for c in cases),
+        "unanswerable": sum(not c.answerable for c in cases),
+    }
+    (out / "report.json").write_text(
+        json.dumps({"meta": meta, "retrieval": retrieval, "generation": generation}, indent=2)
+    )
+    report = evaluation.markdown_report(retrieval, generation, meta)
+    (out / "report.md").write_text(report)
+    print(report)
+    print(f"OpenRouter spend this run: ${llm.budget.spent_usd:.4f}")
+
+
 def cmd_db(settings: Settings, args: argparse.Namespace) -> None:
     """Manage the local database (no Docker): start, stop, status, backup."""
     from lazarus import localdb
@@ -430,6 +473,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("query", nargs="?", help="also show where this query lands (no LLM call)")
     p.add_argument("-k", type=int, default=8)
     p.add_argument("--out", default="data/snapshots")
+    p = sub.add_parser("eval", help="retrieval and answer metrics on a generated test set")
+    p.add_argument("--questions", type=int, default=100, help="answerable test questions")
+    p.add_argument(
+        "--answers", type=int, default=40, help="questions to answer and grade (0: none)"
+    )
     p = sub.add_parser("db", help="the local database: start, stop, status, backup, audit")
     p.add_argument("action", choices=["start", "stop", "status", "backup", "audit"])
     p.add_argument("--pgdata", help="data directory (default: LAZARUS_PGDATA or ~/.lazarus-pg)")
@@ -449,6 +497,7 @@ def main(argv: list[str] | None = None) -> None:
         "query": cmd_query,
         "snapshot": cmd_snapshot,
         "db": cmd_db,
+        "eval": cmd_eval,
         "pods": cmd_pods,
         "serve": cmd_serve,
     }
