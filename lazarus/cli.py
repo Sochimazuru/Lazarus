@@ -331,6 +331,8 @@ def cmd_snapshot(settings: Settings, args: argparse.Namespace) -> None:
     vmap = vector_map(store, Path(settings.data_dir) / "viz")
     titles = dict(store.conn.execute("SELECT id, title FROM documents").fetchall())
     result = retrieve(store, embedder, args.query, args.k) if args.query else None
+    # Without an answer there are no citations; chunks found by meaning stand in for them.
+    focus = [e.chunk.id for e in result.evidence if "vector" in e.methods] if result else None
     paths = render_snapshots(
         store,
         vmap,
@@ -338,6 +340,7 @@ def cmd_snapshot(settings: Settings, args: argparse.Namespace) -> None:
         query=args.query,
         query_vector=result.query_vector if result else None,
         hit_ids=[e.chunk.id for e in result.evidence] if result else None,
+        cited_ids=focus,
         titles=titles,
     )
     for p in paths:

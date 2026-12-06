@@ -129,6 +129,16 @@ GENERIC = {
     "agent",
     "agents",
     "system",
+    "failure",
+    "failures",
+    "future work",
+    "gate",
+    "limitation",
+    "limitations",
+    "error",
+    "errors",
+    "problem",
+    "problems",
 }
 
 
@@ -236,6 +246,81 @@ TYPE_COLOURS = {
 }
 
 
+def failure_overview(store: Store, hubs: int = 8, per_hub: int = 4) -> list[dict]:
+    """The Issue entities raised by the most papers, each with its most frequent links."""
+    rows = store.conn.execute(
+        "WITH ends AS (SELECT lower(source) AS n, doc_id FROM relations "
+        "  UNION ALL SELECT lower(target), doc_id FROM relations) "
+        "SELECT e.name, count(DISTINCT ends.doc_id) FROM ends JOIN entities e ON e.key = ends.n "
+        "WHERE e.type = 'Issue' AND length(ends.n) > 3 AND ends.n <> ALL(%s) "
+        "GROUP BY e.name ORDER BY count(DISTINCT ends.doc_id) DESC, count(*) DESC LIMIT %s",
+        (list(GENERIC), hubs),
+    ).fetchall()
+    out = []
+    for name, papers in rows:
+        edges = store.conn.execute(
+            "SELECT relation, CASE WHEN lower(source) = lower(%s) THEN target ELSE source END, "
+            "lower(source) = lower(%s), bool_or(stated), count(*) FROM relations "
+            "WHERE lower(source) = lower(%s) OR lower(target) = lower(%s) "
+            "GROUP BY 1, 2, 3 ORDER BY bool_or(stated) DESC, count(*) DESC LIMIT %s",
+            (name, name, name, name, per_hub * 3),
+        ).fetchall()
+        seen, picked = set(), []
+        for relation, other, outgoing, stated, n in edges:
+            if other.lower() in seen or other.lower() == name.lower():
+                continue
+            seen.add(other.lower())
+            picked.append((relation, other, outgoing, stated, n))
+            if len(picked) == per_hub:
+                break
+        out.append({"name": name, "papers": papers, "edges": picked})
+    return out
+
+
+def _radial_tree(graph, root, ring: float = 3.0) -> dict:
+    """Radial tree layout: ``root`` in the centre, each BFS level on the next ring, every
+    subtree in its own angular slice (sized by its leaf count), so boxes do not collide."""
+    import math
+
+    import networkx as nx
+
+    tree = nx.bfs_tree(graph, root)
+    leaves: dict = {}
+
+    def count(node) -> int:
+        kids = list(tree.successors(node))
+        leaves[node] = sum(count(k) for k in kids) if kids else 1
+        return leaves[node]
+
+    count(root)
+    pos = {root: (0.0, 0.0)}
+
+    def place(node, lo: float, hi: float, depth: int) -> None:
+        kids = list(tree.successors(node))
+        total = sum(leaves[k] for k in kids) or 1
+        start = lo
+        for kid in kids:
+            span = (hi - lo) * leaves[kid] / total
+            angle = start + span / 2
+            radius = ring * (depth + 1) * (1.0 if depth == 0 else 0.85)
+            pos[kid] = (radius * math.cos(angle), radius * math.sin(angle))
+            place(kid, start, start + span, depth + 1)
+            start += span
+
+    place(root, 0.0, 2 * math.pi, 0)
+    return pos
+
+
+def _wrap(text: str, width: int = 22, lines: int = 2) -> str:
+    import textwrap
+
+    parts = textwrap.wrap(text, width) or [text]
+    if len(parts) > lines:
+        parts = parts[:lines]
+        parts[-1] = parts[-1][: width - 1] + "…"
+    return "\n".join(parts)
+
+
 def render_snapshots(
     store: Store,
     vmap: VectorMap,
@@ -244,136 +329,341 @@ def render_snapshots(
     query_vector: np.ndarray | None = None,
     hit_ids: list[int] | None = None,
     titles: dict[str, str] | None = None,
+    cited_ids: list[int] | None = None,
 ) -> list[Path]:
-    """PNG snapshots: the vector map, the knowledge graph, and (with a query) the query's
-    position on the map with its retrieved chunks, plus the graph of those chunks."""
+    """Legible PNG snapshots: the vector space; the area of it a query lands in; the
+    failure overview of the knowledge graph; and the graph behind one answer."""
+    import math
+
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     import networkx as nx
+    from matplotlib.patches import Ellipse
 
     out_dir.mkdir(parents=True, exist_ok=True)
     titles = {k: clean_title(v) for k, v in (titles or {}).items()}
     docs = sorted(set(vmap.doc_ids))
     cmap = plt.get_cmap("tab20")
     colour = {d: cmap(i % 20) for i, d in enumerate(docs)}
-    point_colours = [colour[d] for d in vmap.doc_ids]
-    written = []
+    xy = vmap.coords
+    written: list[Path] = []
+    plt.rcParams.update({"font.family": "DejaVu Sans", "axes.titlesize": 15})
 
-    def base_map(ax, alpha=0.55):
-        ax.scatter(
-            vmap.coords[:, 0], vmap.coords[:, 1], s=3, c=point_colours, alpha=alpha, linewidths=0
-        )
+    def save(fig, name: str) -> None:
+        path = out_dir / name
+        fig.savefig(path, bbox_inches="tight", facecolor="white")
+        plt.close(fig)
+        written.append(path)
+
+    def clean_axes(ax) -> None:
         ax.set_xticks([])
         ax.set_yticks([])
+        for spine in ax.spines.values():
+            spine.set_visible(False)
 
-    fig, ax = plt.subplots(figsize=(12, 10), dpi=130)
-    base_map(ax)
-    for d in docs:  # label each paper at the centre of its chunks
-        pts = vmap.coords[[i for i, x in enumerate(vmap.doc_ids) if x == d]]
-        if len(pts) >= 25:
-            cx, cy = np.median(pts, axis=0)
-            ax.annotate((titles.get(d) or d)[:38], (cx, cy), fontsize=5.5, ha="center", alpha=0.85)
+    # 1. The vector space: points only.
+    fig, ax = plt.subplots(figsize=(12, 12), dpi=150)
+    ax.scatter(xy[:, 0], xy[:, 1], s=2.5, c=[colour[d] for d in vmap.doc_ids], alpha=0.7, lw=0)
+    clean_axes(ax)
     ax.set_title(
-        f"Lazarus vector space: {len(vmap.chunk_ids):,} chunks from {len(docs)} papers "
-        f"(1024-d Qwen3-Embedding, {vmap.method.upper()} to 2-D; colour = paper)"
+        f"Lazarus vector space: {len(xy):,} chunks from {len(docs)} papers\n"
+        f"1024-dimensional Qwen3 embeddings projected to 2-D ({vmap.method.upper()}); "
+        "one colour per paper",
+        pad=14,
     )
-    path = out_dir / "vector_map.png"
-    fig.savefig(path, bbox_inches="tight")
-    plt.close(fig)
-    written.append(path)
+    save(fig, "vector_map.png")
 
-    def draw_graph(view: dict, title: str, path: Path) -> None:
-        g = nx.MultiDiGraph()
-        for n in view["nodes"]:
-            g.add_node(n["id"], type=n["type"])
-        for e in view["edges"]:
-            g.add_edge(e["source"], e["target"], label=e["relation"], stated=e["stated"])
-        fig, ax = plt.subplots(figsize=(14, 11), dpi=130)
-        pos = nx.spring_layout(g, k=2.6 / max(1, len(g) ** 0.5), seed=7, iterations=300)
-        deg = dict(g.degree())
-        nx.draw_networkx_edges(
-            g,
-            pos,
-            ax=ax,
-            alpha=0.35,
-            arrows=True,
-            arrowsize=7,
-            edge_color=["#333" if d["stated"] else "#999" for _, _, d in g.edges(data=True)],
-            style=["solid" if d["stated"] else "dashed" for _, _, d in g.edges(data=True)],
-        )
-        nx.draw_networkx_nodes(
-            g,
-            pos,
-            ax=ax,
-            node_size=[40 + 25 * deg[n] for n in g],
-            node_color=[TYPE_COLOURS.get(g.nodes[n]["type"], "#BAB0AC") for n in g],
-            alpha=0.9,
-        )
-        nx.draw_networkx_labels(g, pos, ax=ax, labels={n: n[:28] for n in g}, font_size=6)
-        if len(g.edges) <= 80:
-            labels = {(u, v): d["label"] for u, v, d in g.edges(data=True)}
-            nx.draw_networkx_edge_labels(g, pos, ax=ax, edge_labels=labels, font_size=5)
-        handles = [
-            plt.Line2D([], [], marker="o", ls="", color=c, label=t) for t, c in TYPE_COLOURS.items()
-        ]
-        ax.legend(handles=handles, loc="lower left", fontsize=7, title="entity type")
-        ax.set_title(title)
-        ax.axis("off")
-        fig.savefig(path, bbox_inches="tight")
-        plt.close(fig)
-        written.append(path)
-
-    stats = store.stats()
-    draw_graph(
-        graph_view(store, limit=60),
-        f"Lazarus failure graph: issues raised by the most papers, and what they link to\n"
-        f"(from {stats['entities']:,} entities and {stats['relations']:,} relations; "
-        f"solid = stated by the authors, dashed = inferred)",
-        out_dir / "knowledge_graph.png",
-    )
-
+    # 2. Where a query lands: the cluster of the paper that answers it, highlighted.
     if query_vector is not None:
-        q = vmap.project(query_vector)[0]
-        hit_ids = hit_ids or []
         index = {int(c): i for i, c in enumerate(vmap.chunk_ids)}
-        hits = [index[h] for h in hit_ids if h in index]
-        fig, (ax, zoom) = plt.subplots(1, 2, figsize=(18, 8.5), dpi=130)
-        for a in (ax, zoom):
-            base_map(a, alpha=0.25)
-            if hits:
-                a.scatter(*vmap.coords[hits].T, s=40, facecolors="none", edgecolors="black")
-                for h in hits:
-                    a.plot(*zip(q, vmap.coords[h], strict=True), color="red", lw=0.6, alpha=0.6)
-            a.scatter([q[0]], [q[1]], s=260, marker="*", color="red", edgecolors="black", zorder=5)
-        pts = np.vstack([vmap.coords[hits], q[None, :]]) if hits else q[None, :]
-        lo, hi = pts.min(axis=0), pts.max(axis=0)
-        pad = np.maximum((hi - lo) * 0.35, 0.6)
-        zoom.set_xlim(lo[0] - pad[0], hi[0] + pad[0])
-        zoom.set_ylim(lo[1] - pad[1], hi[1] + pad[1])
-        for h in hits:
-            d = vmap.doc_ids[h]
-            zoom.annotate(
-                (titles.get(d) or d)[:30],
-                vmap.coords[h],
-                fontsize=6,
-                xytext=(4, 4),
-                textcoords="offset points",
+        hits = [index[h] for h in (hit_ids or []) if h in index]
+        focus = [index[h] for h in (cited_ids or hit_ids or []) if h in index] or hits
+        top = (
+            max(
+                {vmap.doc_ids[h] for h in focus},
+                key=lambda d: sum(vmap.doc_ids[h] == d for h in focus),
             )
-        ax.set_title(f'Query on the vector map (red star): "{query}"', fontsize=9)
-        zoom.set_title(
-            f"Zoom: query at ({q[0]:.2f}, {q[1]:.2f}) and its {len(hits)} retrieved chunks",
-            fontsize=9,
+            if focus
+            else None
         )
-        path = out_dir / "query_on_map.png"
-        fig.savefig(path, bbox_inches="tight")
-        plt.close(fig)
-        written.append(path)
-        if hit_ids:
-            draw_graph(
-                graph_view(store, chunk_ids=hit_ids, limit=40),
-                f'Knowledge graph behind the answer to: "{query}"',
-                out_dir / "query_graph.png",
+        cluster = np.array([i for i, d in enumerate(vmap.doc_ids) if d == top]) if top else hits
+        pts = xy[cluster] if len(cluster) else xy[hits]
+        centre = np.median(pts, axis=0)
+        dist = np.linalg.norm(pts - centre, axis=1)
+        # The dense core around the retrieved chunks, not the paper's stray chunks elsewhere.
+        anchor = np.median(xy[hits], axis=0) if hits else centre
+        dist = np.linalg.norm(pts - anchor, axis=1)
+        core = pts[dist <= max(np.percentile(dist, 55), 0.3)]
+        lo, hi = core.min(axis=0), core.max(axis=0)
+        span = np.maximum(hi - lo, 0.6) * 1.35 + 0.4
+        fig, ax = plt.subplots(figsize=(12, 12), dpi=150)
+        ax.scatter(xy[:, 0], xy[:, 1], s=2, c="#cfcfcf", alpha=0.6, lw=0)
+        ax.add_patch(
+            Ellipse(
+                (lo + hi) / 2,
+                span[0],
+                span[1],
+                facecolor="#e4572e22",
+                edgecolor="#c0392b",
+                lw=2.2,
+                ls="--",
+                zorder=3,
             )
+        )
+        if len(cluster):
+            ax.scatter(*xy[cluster].T, s=7, c="#e4572e", alpha=0.85, lw=0, zorder=4)
+        if hits:
+            ax.scatter(*xy[hits].T, s=46, c="#c0392b", edgecolors="black", lw=0.8, zorder=5)
+        x0, x1 = ax.get_xlim()
+        y0, y1 = ax.get_ylim()
+        left = (lo[0] + hi[0]) / 2 < (x0 + x1) / 2
+        corner = (
+            (x1 - 0.03 * (x1 - x0), y1 - 0.04 * (y1 - y0))
+            if left
+            else (x0 + 0.03 * (x1 - x0), y1 - 0.04 * (y1 - y0))
+        )
+        edge = (lo + hi) / 2 + np.array([span[0] / 2 if left else -span[0] / 2, 0])
+        ax.annotate(
+            "The answer lives in this cluster:\n"
+            + _wrap(titles.get(top, top or ""), 40, 3)
+            + f"\n({len(cluster)} chunks of this paper; {len(hits)} retrieved)",
+            xy=edge,
+            xytext=corner,
+            ha="right" if left else "left",
+            va="top",
+            fontsize=12,
+            bbox={"boxstyle": "round,pad=0.5", "fc": "white", "ec": "#c0392b"},
+            arrowprops={"arrowstyle": "-|>", "color": "#c0392b", "lw": 1.8},
+            zorder=6,
+        )
+        clean_axes(ax)
+        ax.set_title(
+            "Where the query lands in the vector space\n"
+            + _wrap(f"“{query}”", 80, 2)
+            + "\nred: the paper's chunks; dots outlined in black: chunks retrieved for the answer",
+            pad=14,
+        )
+        save(fig, "query_on_map.png")
+
+    def boxed(ax, x, y, text, colour, size=9, bold=False):
+        ax.text(
+            x,
+            y,
+            text,
+            ha="center",
+            va="center",
+            fontsize=size,
+            zorder=6,
+            fontweight="bold" if bold else "normal",
+            bbox={"boxstyle": "round,pad=0.35", "fc": "white", "ec": colour, "lw": 1.4},
+        )
+
+    # 3. Failure overview: issue hubs on a ring, their links fanned outward.
+    overview = failure_overview(store)
+    if overview:
+        fig, ax = plt.subplots(figsize=(18, 18), dpi=130)
+        n = len(overview)
+        for i, hub in enumerate(overview):
+            a = 2 * math.pi * i / n + math.pi / 2
+            hx, hy = 3.6 * math.cos(a), 3.6 * math.sin(a)
+            k = len(hub["edges"])
+            for j, (relation, other, outgoing, stated, _n) in enumerate(hub["edges"]):
+                b = a + (j - (k - 1) / 2) * 0.5
+                reach = 1.9 if j % 2 == 0 else 2.6  # staggered so neighbours never touch
+                ox, oy = hx + reach * math.cos(b), hy + reach * math.sin(b)
+                start, end = ((hx, hy), (ox, oy)) if outgoing else ((ox, oy), (hx, hy))
+                ax.annotate(
+                    "",
+                    xy=end,
+                    xytext=start,
+                    zorder=2,
+                    arrowprops={
+                        "arrowstyle": "-|>",
+                        "color": "#555" if stated else "#999",
+                        "lw": 1.3,
+                        "ls": "-" if stated else "--",
+                        "shrinkA": 28,
+                        "shrinkB": 28,
+                    },
+                )
+                ax.text(
+                    (hx + ox) / 2,
+                    (hy + oy) / 2,
+                    relation.replace("_", " "),
+                    fontsize=8,
+                    color="#444",
+                    style="italic",
+                    ha="center",
+                    va="center",
+                    zorder=3,
+                    bbox={"fc": "white", "ec": "none", "pad": 0.5, "alpha": 0.85},
+                )
+                boxed(ax, ox, oy, _wrap(other, 20, 2), "#9aa5b1", size=9)
+            boxed(
+                ax,
+                hx,
+                hy,
+                _wrap(hub["name"], 18, 2) + f"\n{hub['papers']} papers",
+                TYPE_COLOURS["Issue"],
+                size=12,
+                bold=True,
+            )
+        boxed(
+            ax,
+            0,
+            0,
+            f"Recurring failure\nissues across\n{len(docs)} papers",
+            "#333",
+            size=13,
+            bold=True,
+        )
+        ax.set_xlim(-7.6, 7.6)
+        ax.set_ylim(-7.6, 7.6)
+        ax.set_aspect("equal")
+        ax.axis("off")
+        stats = store.stats()
+        ax.set_title(
+            f"Lazarus knowledge graph: the {n} issues raised by the most papers and their "
+            f"strongest links\n(from {stats['entities']:,} entities and {stats['relations']:,} "
+            "relations; solid = stated by the authors, dashed = inferred)",
+            fontsize=16,
+            pad=16,
+        )
+        save(fig, "knowledge_graph.png")
+
+    # 4. The graph behind one answer: its most important facts, one tile per component.
+    if hit_ids:
+        view = graph_view(store, chunk_ids=hit_ids, limit=80)
+        types = {nd["id"]: nd["type"] for nd in view["nodes"]}
+        rank = {"Issue": 3, "Model": 2, "Dataset": 2, "Method": 1, "Metric": 1}
+
+        def importance(e):
+            return (
+                rank.get(types.get(e["source"]), 0) + rank.get(types.get(e["target"]), 0),
+                e["stated"],
+                e["count"],
+            )
+
+        # Keep the picture connected: grow outward from the most important entity of the
+        # largest cluster of facts, then add the second cluster as a side panel if it has
+        # enough to say.
+        full = nx.Graph()
+        for e in view["edges"]:
+            full.add_edge(e["source"], e["target"], e=e)
+        clusters = sorted(
+            nx.connected_components(full),
+            key=lambda c: sum(
+                importance(d["e"])[0] for _, _, d in full.subgraph(c).edges(data=True)
+            ),
+            reverse=True,
+        )
+
+        def grow(cluster, budget):
+            sub = full.subgraph(cluster)
+            seed = max(
+                sub,
+                key=lambda nd: sum(
+                    importance(d["e"])[0] + 1 for _, _, d in sub.edges(nd, data=True)
+                ),
+            )
+            picked, frontier, seen = [], [seed], {seed}
+            while frontier and len(picked) < budget:
+                node = frontier.pop(0)
+                for _, other, d in sorted(
+                    sub.edges(node, data=True), key=lambda t: importance(t[2]["e"]), reverse=True
+                ):
+                    if d["e"] not in picked and len(picked) < budget:
+                        picked.append(d["e"])
+                    if other not in seen:
+                        seen.add(other)
+                        frontier.append(other)
+            return picked
+
+        chosen = grow(clusters[0], 16) if clusters else []
+        if len(clusters) > 1 and full.subgraph(clusters[1]).number_of_edges() >= 3:
+            chosen += grow(clusters[1], 6)
+        g = nx.DiGraph()
+        for e in chosen:
+            g.add_edge(e["source"], e["target"], label=e["relation"], stated=e["stated"])
+        comps = sorted(nx.weakly_connected_components(g), key=len, reverse=True)
+        cols = len(comps)
+        rows_n = 1
+        pos = {}
+        offset = 0.0
+        for comp in comps:
+            sub = g.subgraph(comp).to_undirected()
+            root = max(sub, key=sub.degree)
+            local = _radial_tree(sub, root, ring=3.4)
+            xs = [p[0] for p in local.values()]
+            shift = offset - min(xs)
+            for node, (x, y) in local.items():
+                pos[node] = (x + shift, y)
+            offset = max(x + shift for x, _ in local.values()) + 5.0
+        fig, ax = plt.subplots(figsize=(11 * cols + 4, 12 * rows_n), dpi=120)
+        for u, v, d in g.edges(data=True):
+            ax.annotate(
+                "",
+                xy=pos[v],
+                xytext=pos[u],
+                zorder=2,
+                arrowprops={
+                    "arrowstyle": "-|>",
+                    "color": "#c0392b" if d["stated"] else "#999",
+                    "lw": 1.6,
+                    "ls": "-" if d["stated"] else "--",
+                    "shrinkA": 30,
+                    "shrinkB": 30,
+                },
+            )
+            mx, my = (pos[u][0] + pos[v][0]) / 2, (pos[u][1] + pos[v][1]) / 2
+            ax.text(
+                mx,
+                my,
+                d["label"].replace("_", " "),
+                fontsize=9,
+                color="#333",
+                style="italic",
+                ha="center",
+                va="center",
+                zorder=3,
+                bbox={"fc": "white", "ec": "none", "pad": 0.6, "alpha": 0.9},
+            )
+        for node, (x, y) in pos.items():
+            boxed(
+                ax,
+                x,
+                y,
+                _wrap(node, 22, 2),
+                TYPE_COLOURS.get(types.get(node, "Other")),
+                size=10,
+                bold=types.get(node) == "Issue",
+            )
+        handles = [
+            plt.Line2D([], [], marker="s", ls="", mfc="white", mec=c, mew=2, ms=11, label=t)
+            for t, c in TYPE_COLOURS.items()
+        ]
+        ax.legend(
+            handles=handles,
+            loc="lower right",
+            fontsize=10,
+            title="box outline = type",
+            frameon=True,
+        )
+        # Text boxes and arrows do not move the axis limits, so set them from the layout.
+        xs = [p[0] for p in pos.values()]
+        ys = [p[1] for p in pos.values()]
+        ax.set_xlim(min(xs) - 2.2, max(xs) + 2.2)
+        ax.set_ylim(min(ys) - 1.6, max(ys) + 1.6)
+        ax.axis("off")
+        ax.set_title(
+            "The knowledge graph behind the answer to\n"
+            + _wrap(f"“{query}”", 90, 2)
+            + f"\n{len(chosen)} most important facts from the {len(hit_ids)} retrieved chunks "
+            "(red = stated by the authors, dashed grey = inferred)",
+            fontsize=14,
+            pad=14,
+        )
+        save(fig, "query_graph.png")
     return written
